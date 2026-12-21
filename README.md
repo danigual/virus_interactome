@@ -18,6 +18,17 @@ pip install -e .
 
 > Requires Python ≥ 3.9. A dedicated conda environment is recommended due to the `moleculekit` dependency.
 
+### Running the tests
+
+```bash
+pip install -e ".[test]"        # adds pytest and pytest-cov
+python -m pytest tests/unit
+```
+
+### Machine paths
+
+Copy `config/paths.example.json` to `config/paths.json` (ignored by git) and fill in the paths of your machine.
+
 ---
 
 ## Pipeline Overview

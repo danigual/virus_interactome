@@ -25,6 +25,12 @@ dependencies = [
     "networkx"
 ]
 
+[project.optional-dependencies]
+test = [
+    "pytest",
+    "pytest-cov"
+]
+
 [pytest]
 pythonpath = "virus_interactome"
 

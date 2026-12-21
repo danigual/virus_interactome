@@ -14,3 +14,4 @@ INTERACTOME_DOC.md
 Testing_pipeline.md
 virus_interactome/scripts/
 .coverage
+config/paths.json
