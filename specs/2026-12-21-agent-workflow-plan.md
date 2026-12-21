@@ -33,16 +33,17 @@
 
 **Files:**
 - Create: `config/paths.example.json`, `config/paths.json` (local, not committed)
-- Modify: `.gitignore` (add `config/paths.json`)
+- Modify: `.gitignore` (add `config/paths.json`), `pyproject.toml` (test dependencies), `README.md` (how to install and run the tests)
 
 **Interfaces:**
 - Produces: `config/paths.json` keys `vault_dir`, `agy_bin`, `data_dir` (absolute paths, strings).
 
-- [ ] **Step 1: Ask Daniel** for OK to run `conda install -n virus_interactome -c conda-forge pytest -y`. Stop here without it.
-- [ ] **Step 2: Install and check:** `conda run -n virus_interactome python -m pytest -q tests/unit` → existing suite runs (record pass/fail counts; failures that predate this plan are reported, not fixed).
-- [ ] **Step 3: Write** `config/paths.example.json` with the three keys and placeholder values (`"/path/to/tfm-vault"`, …) and `config/paths.json` with this machine's values: `/home/daniel/tfm-vault`, `/media/DATA/tools/antigravity/bin/agy`, `/media/DATA/ppi_data`.
-- [ ] **Step 4: Verify** `git status --porcelain config/` shows only `paths.example.json`.
-- [ ] **Step 5: Commit** `.gitignore` and `config/paths.example.json`: `chore: config skeleton for machine paths`.
+- [ ] **Step 1: Declare the test dependencies** in `pyproject.toml`: `[project.optional-dependencies] test = ["pytest", "pytest-cov"]` (Daniel, 2026-12-21: the tests must be in the dependency file). Add to `README.md` the two commands to install them and run the suite.
+- [ ] **Step 2: Ask Daniel** for OK to run `conda install -n virus_interactome -c conda-forge pytest pytest-cov -y`. Stop here without it.
+- [ ] **Step 3: Install and check:** `conda run -n virus_interactome python -m pytest -q tests/unit` → existing suite runs (record pass/fail counts; failures that predate this plan are reported, not fixed).
+- [ ] **Step 4: Write** `config/paths.example.json` with the three keys and placeholder values (`"/path/to/tfm-vault"`, …) and `config/paths.json` with this machine's values: `/home/daniel/tfm-vault`, `/media/DATA/tools/antigravity/bin/agy`, `/media/DATA/ppi_data`.
+- [ ] **Step 5: Verify** `git status --porcelain config/` shows only `paths.example.json`.
+- [ ] **Step 6: Commit** `.gitignore`, `pyproject.toml`, `README.md` and `config/paths.example.json`: `chore: test dependencies and config skeleton for machine paths`.
 
 ### Task 2: Decisions in the vault (shared memory)
 
@@ -61,10 +62,15 @@
 - [ ] **Step 5: Shrink memory:** migrated entries become one-line pointers to their vault page; update `MEMORY.md`.
 - [ ] **Step 6: Commit and push the vault:** `wiki/decisions: shared project decisions (moved from agent memory)`.
 
-### Task 3: Task-file template
+### Task 3: How we work with intent, specs and tests (workflow) + task-file template
+
+Daniel (2026-12-21): the TDD/SDD way of working is not well structured yet. Before the template, agree it with him
+in conversation (one question at a time) and write it down. Nothing here is decided by the agent alone.
 
 **Files:**
-- Create: `specs/_TEMPLATE.md`
+- Create: `specs/WORKFLOW.md` (the agreed way of working), `specs/_TEMPLATE.md`
+
+- [ ] **Step 0: Agree the workflow with Daniel** and write `specs/WORKFLOW.md`; its content then drives the template below.
 
 - [ ] **Step 1: Write** the template with sections `## Intent` (What / Why / Never, then `Author: Daniel` or `Author: drafted by the agent, approved by Daniel on <date>`), `## Contract (optional)`, `## Tests` (list of `tests/...::test_name`), and a top comment: "edit in place; the commit message says why; no v2 files".
 - [ ] **Step 2: Commit:** `specs: task-file template (intent + contract + tests)`.
