@@ -71,21 +71,39 @@ def classify_chains(chains: np.ndarray, residue_types: np.ndarray) -> dict:
     Parameters
     ----------
     chains : np.ndarray
-        Per-atom/residue chain identifiers (e.g. ``mol.chain[cb_mask]``).
+        Per-residue chain identifiers (e.g. ``mol.chain[cb_mask]``).
     residue_types : np.ndarray
-        Per-atom/residue three-letter residue names (e.g. ``mol.resname``).
+        Per-residue three-letter residue names (e.g. ``mol.resname[cb_mask]``).
 
     Returns
     -------
     dict
         ``{chain_id: 'protein' | 'nucleic_acid'}``
     """
+    chains_arr = np.asarray(chains)
+    res_arr = np.asarray(residue_types)
+    if len(chains_arr) != len(res_arr):
+        raise ValueError(
+            f"chains length ({len(chains_arr)}) != residue_types length ({len(res_arr)})"
+        )
     chain_types = {}
-    for chain in np.unique(chains):
-        indices = np.where(chains == chain)[0]
-        nuc_count = sum(r in nuc_residue_set for r in residue_types[indices])
+    for chain in np.unique(chains_arr):
+        indices = np.where(chains_arr == chain)[0]
+        nuc_count = sum(r in nuc_residue_set for r in res_arr[indices])
         chain_types[chain] = 'nucleic_acid' if nuc_count > 0 else 'protein'
     return chain_types
+
+
+def _validate_plddt_scale(plddt_by_res) -> np.ndarray:
+    """Convert pLDDT array-like to float ndarray and reject unscaled (0, 1] values."""
+    arr = np.asarray(plddt_by_res, dtype=float)
+    finite = arr[np.isfinite(arr)]
+    if finite.size > 0 and np.any(finite > 0.0) and float(np.nanmax(finite)) <= 1.0:
+        raise ValueError(
+            "plddt_by_res appears to be on the [0, 1] scale (max <= 1.0); "
+            "multiply by 100 before calling calculate_pdockq / calculate_pdockq2."
+        )
+    return arr
 
 
 def _load_mol(mol_file) -> Molecule:
@@ -122,16 +140,16 @@ def calculate_pdockq(
         Columns: ``chain1``, ``chain2``, ``pDockQ``.
         One row per unordered pair (combinations, not permutations).
     """
+    cb_plddt = _validate_plddt_scale(plddt_by_res)
     mol = _load_mol(mol_file)
     cb_mask = np.logical_or(mol.name == "CB", np.logical_and(mol.resname == "GLY",  mol.name == "CA"))
-    cb_plddt = plddt_by_res
 
     coordinates = mol.coords[cb_mask].reshape(-1,3)
     distances = np.sqrt(((coordinates[:, np.newaxis, :] - coordinates[np.newaxis, :, :])**2).sum(axis=2))
     chains = mol.chain[cb_mask]
     unique_chains = [str(i) for i in np.unique(chains)]
 
-    pDockQ = pd.DataFrame({"chain1": [], "chain2": [], "pDockQ": []})
+    rows = []
     for chain1, chain2 in itertools.combinations(unique_chains, 2):
         interface_distances = distances[np.ix_(np.where(chains==chain1)[0], np.where(chains==chain2)[0])]
         interface_matrix = interface_distances<=pDockQ_cutoff
@@ -148,9 +166,9 @@ def calculate_pdockq(
             mean_plddt = np.concatenate((cb_plddt_chain1, cb_plddt_chain2)).mean()
             x = mean_plddt * math.log10(npairs)
             tmp_pdockq = 0.724 / (1 + math.exp(-0.052*(x-152.611)))+0.018
-        pDockQ = pd.concat([pDockQ, pd.DataFrame({"chain1": [chain1], "chain2": [chain2], "pDockQ": [tmp_pdockq]})], ignore_index=True)
+        rows.append({"chain1": chain1, "chain2": chain2, "pDockQ": float(tmp_pdockq)})
 
-    return pDockQ
+    return pd.DataFrame(rows, columns=["chain1", "chain2", "pDockQ"])
 
 def calculate_pdockq2(
     mol_file: Union[str, Molecule],
@@ -180,17 +198,18 @@ def calculate_pdockq2(
         Columns: ``chain1``, ``chain2``, ``pDockQ2``.
         One row per ordered pair (permutations).
     """
+    cb_plddt = _validate_plddt_scale(plddt_by_res)
+    pae_matrix = np.asarray(pae_matrix, dtype=float)
     mol = _load_mol(mol_file)
         
     cb_mask = np.logical_or(mol.name == "CB", np.logical_and(mol.resname == "GLY",  mol.name == "CA"))
-    cb_plddt = plddt_by_res
 
     coordinates = mol.coords[cb_mask].reshape(-1,3)
     distances = np.sqrt(((coordinates[:, np.newaxis, :] - coordinates[np.newaxis, :, :])**2).sum(axis=2))
     chains = mol.chain[cb_mask]
     unique_chains = [str(i) for i in np.unique(chains)]
 
-    pDockQ2 = pd.DataFrame({"chain1": [], "chain2": [], "pDockQ2": []})
+    rows = []
     for chain1, chain2 in itertools.permutations(unique_chains, 2):
         interface_distances = distances[np.ix_(np.where(chains==chain1)[0], np.where(chains==chain2)[0])]
         interface_pae = pae_matrix[np.ix_(np.where(chains==chain1)[0], np.where(chains==chain2)[0])]
@@ -210,9 +229,9 @@ def calculate_pdockq2(
             mean_ptm = pae_ptm_sum / npairs
             x = mean_plddt * mean_ptm
             tmp_pdockq2 = 1.31 / (1 + math.exp(-0.075 * (x - 84.733))) + 0.005
-        pDockQ2 = pd.concat([pDockQ2, pd.DataFrame({"chain1": [chain1], "chain2": [chain2], "pDockQ2": [tmp_pdockq2]})], ignore_index=True)
+        rows.append({"chain1": chain1, "chain2": chain2, "pDockQ2": float(tmp_pdockq2)})
 
-    return pDockQ2
+    return pd.DataFrame(rows, columns=["chain1", "chain2", "pDockQ2"])
 
 def calculate_LIS(mol_file, pae_matrix, threshold=12.0):
     """Backwards-compatible wrapper. Returns DataFrame with LIS only."""
@@ -242,6 +261,7 @@ def calculate_LIS_family(
         chain1, chain2, LIS, LIA, cLIS, cLIA, iLIS, iLIA, LIR, cLIR
     One row per ordered (chain1, chain2) pair.
     """
+    pae_matrix = np.asarray(pae_matrix, dtype=float)
     mol = _load_mol(mol_file)
 
     cb_mask = np.logical_or(
@@ -300,7 +320,10 @@ def calculate_LIS_family(
             "LIR": lir_str, "cLIR": clir_str,
         })
 
-    return pd.DataFrame(rows)
+    return pd.DataFrame(
+        rows,
+        columns=["chain1", "chain2", "LIS", "LIA", "cLIS", "cLIA", "iLIS", "iLIA", "LIR", "cLIR"],
+    )
 
 def calculate_ipsae(
     mol_file: Union[str, Molecule],
@@ -330,6 +353,7 @@ def calculate_ipsae(
         Columns: ``chain1``, ``chain2``, ``ipSAE``, ``ipSAE_d0chn``, ``ipSAE_d0dom``.
         One row per ordered pair (permutations).
     """
+    pae_matrix = np.asarray(pae_matrix, dtype=float)
     mol = _load_mol(mol_file)
         
     cb_mask = np.logical_or(mol.name == "CB", np.logical_and(mol.resname == "GLY",  mol.name == "CA"))
@@ -337,8 +361,8 @@ def calculate_ipsae(
     chains = mol.chain[cb_mask]
     unique_chains = [str(i) for i in np.unique(chains)]
 
-    ipsae = pd.DataFrame({"chain1": [], "chain2": [], "ipSAE": [], "ipSAE_d0chn": [], "ipSAE_d0dom": []})
-    chain_dict = classify_chains(chains, mol.resname)
+    rows = []
+    chain_dict = classify_chains(chains, mol.resname[cb_mask])
     chain_pair_type = init_chainpairdict_zeros(unique_chains)
     for chain1 in unique_chains:
         for chain2 in unique_chains:
@@ -347,6 +371,12 @@ def calculate_ipsae(
                 chain_pair_type[chain1][chain2]='nucleic_acid'
             else:
                 chain_pair_type[chain1][chain2]='protein'
+
+    def _max_row_mean(ptm_sub: np.ndarray, valid_mask: np.ndarray) -> float:
+        row_counts = valid_mask.sum(axis=1)
+        valid_rows = row_counts > 0
+        row_sums = np.where(valid_mask, ptm_sub, 0.0).sum(axis=1)
+        return float(np.max(row_sums[valid_rows] / row_counts[valid_rows]))
 
     for chain1, chain2 in itertools.permutations(unique_chains, 2):
         n0chn = np.sum(chains==chain1) + np.sum(chains==chain2) # total number of residues in chain1 and chain2
@@ -358,9 +388,7 @@ def calculate_ipsae(
 
         if interface_pae_mask.any():
             interface_ptm_d0chn = ptm_matrix_d0chn[chains == chain1][:, chains == chain2]
-            interface_ptm_d0chn[np.logical_not(interface_pae_mask)] = np.nan
-            ipsae_d0chn_byres = np.nanmean(interface_ptm_d0chn, axis=1)
-            tmp_ipSAE_d0chn = np.nanmax(ipsae_d0chn_byres)
+            tmp_ipSAE_d0chn = _max_row_mean(interface_ptm_d0chn, interface_pae_mask)
 
             res_chain1_indices, res_chain2_indices = np.where(interface_pae_mask)
             unique_res_chain1_indexes = np.unique(res_chain1_indices)
@@ -370,27 +398,26 @@ def calculate_ipsae(
             ptm_matrix_d0dom = ptm_func_vec(pae_matrix, d0dom)
             valid_pairs_matrix = (chains == chain2) & (pae_matrix < pae_cutoff)
             interface_ptm_d0dom = ptm_matrix_d0dom[chains == chain1][:, chains == chain2]
-            interface_ptm_d0dom[np.logical_not(interface_pae_mask)] = np.nan
-            ipsae_d0dom_byres = np.nanmean(interface_ptm_d0dom, axis=1)
-            tmp_ipSAE_d0dom = np.nanmax(ipsae_d0dom_byres)
+            tmp_ipSAE_d0dom = _max_row_mean(interface_ptm_d0dom, interface_pae_mask)
             
             n0res_byres_all = np.sum(valid_pairs_matrix, axis=1)
             d0res_byres = calc_d0_array(n0res_byres_all, chain_pair_type[chain1][chain2])
             ptm_matrix_d0res = np.array([ptm_func_vec(pae_matrix[i], d0res_byres[i]) for i in range(numres)])
             interface_ptm_d0res = ptm_matrix_d0res[chains == chain1][:, chains == chain2]
-            interface_ptm_d0res[np.logical_not(interface_pae_mask)] = np.nan
-            ipsae_d0res_byres = np.nanmean(interface_ptm_d0res, axis=1)
-            tmp_ipSAE_d0res = np.nanmax(ipsae_d0res_byres)
-            # print(ipsae_d0res_byres.shape)
+            tmp_ipSAE_d0res = _max_row_mean(interface_ptm_d0res, interface_pae_mask)
 
-            ipsae = pd.concat([ipsae, pd.DataFrame({"chain1": [chain1], "chain2": [chain2], 
-                                                    "ipSAE": [tmp_ipSAE_d0res], "ipSAE_d0chn": [tmp_ipSAE_d0chn],
-                                                    "ipSAE_d0dom": [tmp_ipSAE_d0dom]})])
+            rows.append({
+                "chain1": chain1, "chain2": chain2,
+                "ipSAE": tmp_ipSAE_d0res,
+                "ipSAE_d0chn": tmp_ipSAE_d0chn,
+                "ipSAE_d0dom": tmp_ipSAE_d0dom,
+            })
         else: 
-            ipsae = pd.concat([ipsae, pd.DataFrame({"chain1": [chain1], "chain2": [chain2], 
-                                                    "ipSAE": [0], "ipSAE_d0chn": [0],
-                                                    "ipSAE_d0dom": [0]})])
-    return ipsae.reset_index(drop=True)
+            rows.append({
+                "chain1": chain1, "chain2": chain2,
+                "ipSAE": 0.0, "ipSAE_d0chn": 0.0, "ipSAE_d0dom": 0.0,
+            })
+    return pd.DataFrame(rows, columns=["chain1", "chain2", "ipSAE", "ipSAE_d0chn", "ipSAE_d0dom"])
 
 
 def calculate_all_metrics(
@@ -419,50 +446,77 @@ def calculate_all_metrics(
     """
     mol = _load_mol(mol_file)
 
-    pae = all_metrics["pae"]
-    plddt_by_residue = all_metrics["cb_plddts"]
-    chain_by_res = np.array(all_metrics["token_chain_ids"])
+    cb_mask = np.logical_or(
+        mol.name == "CB",
+        np.logical_and(mol.resname == "GLY", mol.name == "CA"),
+    )
+    n_cb = int(cb_mask.sum())
+    unique_chains = [str(c) for c in np.unique(mol.chain[cb_mask])]
+    if len(unique_chains) < 2:
+        raise ValueError(
+            f"calculate_all_metrics requires at least 2 chains, found {len(unique_chains)}: {unique_chains}"
+        )
+    chain_a, chain_b = unique_chains[0], unique_chains[1]
+
+    pae = np.asarray(all_metrics["pae"], dtype=float)
+    plddt_by_residue = np.asarray(all_metrics["cb_plddts"], dtype=float)
+    chain_by_res = np.asarray(all_metrics["token_chain_ids"], dtype=str)
+
+    if pae.ndim != 2 or pae.shape[0] != pae.shape[1]:
+        raise ValueError(f"pae must be a square 2D array, got shape {pae.shape}")
+    n_pae = pae.shape[0]
+    if len(plddt_by_residue) != n_pae or len(chain_by_res) != n_pae or n_pae != n_cb:
+        raise ValueError(
+            f"Shape mismatch: pae={pae.shape}, cb_plddts={len(plddt_by_residue)}, "
+            f"token_chain_ids={len(chain_by_res)}, cb_mask_count={n_cb}"
+        )
+    token_chains = set(chain_by_res.tolist())
+    if chain_a not in token_chains or chain_b not in token_chains:
+        raise ValueError(
+            f"token_chain_ids ({sorted(token_chains)}) do not match structure chains "
+            f"({chain_a!r}, {chain_b!r})"
+        )
 
     ipsae = calculate_ipsae(mol, pae)
 
-    ipSAE_AB = ipsae.loc[(ipsae.chain1 == "A") & (ipsae.chain2 == "B"), "ipSAE"].values[0]
-    ipSAE_BA = ipsae.loc[(ipsae.chain1 == "B") & (ipsae.chain2 == "A"), "ipSAE"].values[0]
+    ipSAE_AB = ipsae.loc[(ipsae.chain1 == chain_a) & (ipsae.chain2 == chain_b), "ipSAE"].values[0]
+    ipSAE_BA = ipsae.loc[(ipsae.chain1 == chain_b) & (ipsae.chain2 == chain_a), "ipSAE"].values[0]
     lis_df = calculate_LIS_family(mol, pae)
     pdockq = calculate_pdockq(mol, plddt_by_res=plddt_by_residue)
     pdockq2 = calculate_pdockq2(mol, plddt_by_res=plddt_by_residue, pae_matrix=pae)
 
-    def _lis_val(chain1: str, chain2: str, col: str):
-        """Safe lookup for a LIS-family column; returns 0.0 if row missing."""
+    def _lis_val(chain1: str, chain2: str, col: str, default=0.0):
+        """Safe lookup for a LIS-family column; returns default if row missing."""
         row = lis_df.loc[(lis_df.chain1 == chain1) & (lis_df.chain2 == chain2), col]
-        return row.values[0] if len(row) > 0 else 0.0
+        return row.values[0] if len(row) > 0 else default
 
-    lis_ab   = _lis_val("A", "B", "LIS")
-    lis_ba   = _lis_val("B", "A", "LIS")
-    lia_ab   = _lis_val("A", "B", "LIA")
-    lia_ba   = _lis_val("B", "A", "LIA")
-    clis_ab  = _lis_val("A", "B", "cLIS")
-    clis_ba  = _lis_val("B", "A", "cLIS")
-    clia_ab  = _lis_val("A", "B", "cLIA")
-    clia_ba  = _lis_val("B", "A", "cLIA")
-    ilis_ab  = _lis_val("A", "B", "iLIS")
-    ilis_ba  = _lis_val("B", "A", "iLIS")
-    ilia_ab  = _lis_val("A", "B", "iLIA")
-    ilia_ba  = _lis_val("B", "A", "iLIA")
+    lis_ab   = _lis_val(chain_a, chain_b, "LIS")
+    lis_ba   = _lis_val(chain_b, chain_a, "LIS")
+    lia_ab   = _lis_val(chain_a, chain_b, "LIA")
+    lia_ba   = _lis_val(chain_b, chain_a, "LIA")
+    clis_ab  = _lis_val(chain_a, chain_b, "cLIS")
+    clis_ba  = _lis_val(chain_b, chain_a, "cLIS")
+    clia_ab  = _lis_val(chain_a, chain_b, "cLIA")
+    clia_ba  = _lis_val(chain_b, chain_a, "cLIA")
+    ilis_ab  = _lis_val(chain_a, chain_b, "iLIS")
+    ilis_ba  = _lis_val(chain_b, chain_a, "iLIS")
+    ilia_ab  = _lis_val(chain_a, chain_b, "iLIA")
+    ilia_ba  = _lis_val(chain_b, chain_a, "iLIA")
 
     return {
         "pLDDT_mean": np.mean(plddt_by_residue),
-        "pLDDT_mean_A": np.mean(plddt_by_residue[chain_by_res == "A"]),
-        "pLDDT_mean_B": np.mean(plddt_by_residue[chain_by_res == "B"]),
-        "pLDDT_median_A": np.median(plddt_by_residue[chain_by_res == "A"]),
-        "pLDDT_median_B": np.median(plddt_by_residue[chain_by_res == "B"]),
+        "pLDDT_mean_A": np.mean(plddt_by_residue[chain_by_res == chain_a]),
+        "pLDDT_mean_B": np.mean(plddt_by_residue[chain_by_res == chain_b]),
+        "pLDDT_median_A": np.median(plddt_by_residue[chain_by_res == chain_a]),
+        "pLDDT_median_B": np.median(plddt_by_residue[chain_by_res == chain_b]),
         "pae_mean": np.mean(pae),
-        "pae_mean_A": np.mean(pae[chain_by_res == "A"][:, chain_by_res == "A"]),
-        "pae_mean_B": np.mean(pae[chain_by_res == "B"][:, chain_by_res == "B"]),
-        "pae_mean_AB": np.mean([np.mean(pae[chain_by_res == "A"][:, chain_by_res == "B"]),
-                                np.mean(pae[chain_by_res == "B"][:, chain_by_res == "A"])]),
-        "pDockQ": pdockq.loc[(pdockq.chain1 == "A") & (pdockq.chain2 == "B"), "pDockQ"].values[0],
-        "pDockQ2_AB": pdockq2.loc[(pdockq2.chain1 == "A") & (pdockq2.chain2 == "B"), "pDockQ2"].values[0],
-        "pDockQ2_BA": pdockq2.loc[(pdockq2.chain1 == "B") & (pdockq2.chain2 == "A"), "pDockQ2"].values[0],
+        "pae_mean_A": np.mean(pae[chain_by_res == chain_a][:, chain_by_res == chain_a]),
+        "pae_mean_B": np.mean(pae[chain_by_res == chain_b][:, chain_by_res == chain_b]),
+        "pae_mean_AB": np.mean([np.mean(pae[chain_by_res == chain_a][:, chain_by_res == chain_b]),
+                                np.mean(pae[chain_by_res == chain_b][:, chain_by_res == chain_a])]),
+        "pDockQ": pdockq.loc[(pdockq.chain1 == chain_a) & (pdockq.chain2 == chain_b), "pDockQ"].values[0],
+        "pDockQ2_AB": pdockq2.loc[(pdockq2.chain1 == chain_a) & (pdockq2.chain2 == chain_b), "pDockQ2"].values[0],
+        "pDockQ2_BA": pdockq2.loc[(pdockq2.chain1 == chain_b) & (pdockq2.chain2 == chain_a), "pDockQ2"].values[0],
         # LIS family (Kim et al. 2024/2025)
         "LIS_AB": lis_ab,  "LIS_BA": lis_ba,
         "LIA_AB": lia_ab,  "LIA_BA": lia_ba,
@@ -475,14 +529,14 @@ def calculate_all_metrics(
         "Best_iLIS": float(max(ilis_ab, ilis_ba)),
         "Best_iLIA": float(max(ilia_ab, ilia_ba)),
         # LIR residue index strings (chain1 side for A→B direction)
-        "LIR_AB":  _lis_val("A", "B", "LIR"),
-        "cLIR_AB": _lis_val("A", "B", "cLIR"),
+        "LIR_AB":  _lis_val(chain_a, chain_b, "LIR", default=""),
+        "cLIR_AB": _lis_val(chain_a, chain_b, "cLIR", default=""),
         # ipSAE (Dunbrack 2025)
         "ipSAE_AB": ipSAE_AB,
         "ipSAE_BA": ipSAE_BA,
         "max_ipSAE": float(np.max([ipSAE_AB, ipSAE_BA])),
-        "ipSAE_d0chn_AB": ipsae.loc[(ipsae.chain1 == "A") & (ipsae.chain2 == "B"), "ipSAE_d0chn"].values[0],
-        "ipSAE_d0chn_BA": ipsae.loc[(ipsae.chain1 == "B") & (ipsae.chain2 == "A"), "ipSAE_d0chn"].values[0],
-        "ipSAE_d0dom_AB": ipsae.loc[(ipsae.chain1 == "A") & (ipsae.chain2 == "B"), "ipSAE_d0dom"].values[0],
-        "ipSAE_d0dom_BA": ipsae.loc[(ipsae.chain1 == "B") & (ipsae.chain2 == "A"), "ipSAE_d0dom"].values[0],
+        "ipSAE_d0chn_AB": ipsae.loc[(ipsae.chain1 == chain_a) & (ipsae.chain2 == chain_b), "ipSAE_d0chn"].values[0],
+        "ipSAE_d0chn_BA": ipsae.loc[(ipsae.chain1 == chain_b) & (ipsae.chain2 == chain_a), "ipSAE_d0chn"].values[0],
+        "ipSAE_d0dom_AB": ipsae.loc[(ipsae.chain1 == chain_a) & (ipsae.chain2 == chain_b), "ipSAE_d0dom"].values[0],
+        "ipSAE_d0dom_BA": ipsae.loc[(ipsae.chain1 == chain_b) & (ipsae.chain2 == chain_a), "ipSAE_d0dom"].values[0],
     }
