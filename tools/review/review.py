@@ -21,6 +21,20 @@ DEFAULT_TIMEOUT_S = 900
 
 CLAUDE_ALLOWED_TOOLS = "Read,Grep,Glob"
 CLAUDE_DISALLOWED_TOOLS = "Edit,Write,Bash,NotebookEdit,WebFetch,WebSearch"
+CLAUDE_DENY_SETTINGS = json.dumps(
+    {
+        "permissions": {
+            "deny": [
+                "Read(/media/DATA/ppi_data/aav/**)",
+                "Grep(/media/DATA/ppi_data/aav/**)",
+                "Glob(/media/DATA/ppi_data/aav/**)",
+                "Read(**/aav/**)",
+                "Grep(**/aav/**)",
+                "Glob(**/aav/**)",
+            ]
+        }
+    }
+)
 VERDICT_LINE_RE = re.compile(r"^VERDICT:\s*(.+?)\s*$")
 
 
@@ -153,13 +167,15 @@ def build_reviewer_command(
             "--permission-prompts",
             "none",
             "--strict-mcp-config",
+            "--settings",
+            CLAUDE_DENY_SETTINGS,
             "--no-session-persistence",
             "--output-format",
             "json",
         ]
         for directory in add_dirs:
             cmd.extend(["--add-dir", str(directory)])
-        cmd.append(prompt)
+        cmd.extend(["--", prompt])
         return cmd
     raise ValueError(
         f"Unsupported or unverified reviewer CLI: {reviewer!r} "

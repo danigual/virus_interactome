@@ -14,6 +14,7 @@
 --permission-mode plan
 --permission-prompts none
 --strict-mcp-config
+--settings '{"permissions":{"deny":["Read(/media/DATA/ppi_data/aav/**)","Grep(/media/DATA/ppi_data/aav/**)","Glob(/media/DATA/ppi_data/aav/**)","Read(**/aav/**)","Grep(**/aav/**)","Glob(**/aav/**)"]}}'
 --no-session-persistence
 --output-format json
 ```

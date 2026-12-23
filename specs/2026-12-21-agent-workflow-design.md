@@ -1,17 +1,17 @@
 # Design: how the agents work on the TFM (intent + spec + tests, shared decisions, cross-model review)
 
-- Date: 2026-12-21 (updated 2026-12-23: model-agnostic roles, Gemini orchestrates / Claude reviews, `aav/` excluded)
-- Intent author: Daniel (stated in conversation on 2026-12-21; role swap and model-agnostic clarification on 2026-12-21/22/23); drafted by the agent, approved by Daniel.
-- Data sent to the reviewer: Daniel accepts that the reviewer reads repo, vault and TFM data under `/media/DATA/ppi_data/{adeno,pkv_rf02,tsv_n1}`; `/media/DATA/ppi_data/aav/` is out of TFM scope and **strictly excluded** (never read by any agent).
+- Date: 2026-12-21 (updated 2026-12-23: strictly model-agnostic wording, `WORKFLOW.md` + legacy test-audit linkage, technical `aav/` deny rule)
+- Intent author: Daniel (stated in conversation on 2026-12-21; model-agnostic workflow and role assignment updated 2026-12-22/23; see `wiki/decisions/2026-12-21-model-agnostic-agent-workflow.md`); drafted by the agent, approved by Daniel.
+- Data sent to the reviewer: Daniel accepts that the configured external reviewer (and its model provider) may read the code repo, vault, and TFM data under `/media/DATA/ppi_data/{adeno,pkv_rf02,tsv_n1}`; `/media/DATA/ppi_data/aav/` is out of TFM scope and **strictly excluded** (enforced both by path checks and CLI deny rules).
 - Scope: `virus_interactome` fork (`danigual/virus_interactome`) and the TFM vault (`danigual/tfm-vault`).
 
 ## 1. Intent
 
 **What.** Daniel works with a **model-agnostic** multi-role agent workflow: at setup, Daniel assigns which model
-**orchestrates/builds**, which runs **subagents** (e.g., test-writer and test-gap-finder for important code), and
-which **reviews** (from another model family, read-only). Current assignment (since 2026-12-22): Antigravity
-(Gemini) orchestrates and writes; Claude Code (`claude -p`) is the read-only cross-model reviewer. `agy` remains
-a supported reviewer option in config. The work follows a mix of intent-driven, spec-driven and test-driven
+**orchestrates/builds**, which runs **internal subagents** (test-writer and test-gap-finder for important code; see
+`specs/WORKFLOW.md`), and which **reviews** (from another model family, read-only). Current tool assignments and
+binary paths live exclusively in local `config/paths.json` and `wiki/decisions/2026-12-21-model-agnostic-agent-workflow.md`
+(never hard-coded in specs or scripts). The work follows a mix of intent-driven, spec-driven and test-driven
 development. Every decision that matters lives in files all agents (and Daniel) can read, under git.
 
 **Why.**
@@ -28,12 +28,14 @@ development. Every decision that matters lives in files all agents (and Daniel) 
 
 **Never (anti-goals; a change that breaks one is a blocker).**
 1. The reviewer never judges from the author's summary. It reads the original files itself (no "broken telephone").
-2. The reviewer never writes: no edits to the repo, the vault or the data. It only produces a review.
+2. The reviewer never writes: no edits to the repo, the vault or the data. The reviewer only returns plain text;
+   the runner script (`tools/review/review.py`) is the sole writer of the review file.
 3. No data in git (no structures, zips, prediction outputs). `/media/DATA/ppi_data` is never `git add`-ed.
 4. No hard-coded paths or parameters in code or notebooks.
 5. A task is never closed while a reviewer blocker is open, unless Daniel decides it, and that decision is recorded.
 6. No AI/agent attribution (`Co-Authored-By`, `Claude-Session`, "Generated with…") in commits or PRs.
-7. Never read or touch `/media/DATA/ppi_data/aav/`.
+7. Never read or touch `/media/DATA/ppi_data/aav/` (enforced both by script path checks and CLI deny rules).
+8. Legacy tests (590 pre-TDD unit tests) are never treated as proof of correctness until audited (`wiki/decisions/2026-12-21-test-audit-and-important-code-workflow.md`); important new code follows the 6-step loop in `specs/WORKFLOW.md`.
 
 ## 2. Goals and non-goals
 
@@ -52,9 +54,8 @@ Non-goals (for now)
 
 ## 3. Constraints
 - Lab machine PC-MJR-002, no sudo; heavy things on `/media/DATA`, not on `/`.
-- Reviewer CLIs installed on PC-MJR-002: `claude` (`/home/daniel/.local/bin/claude`, 2.1.353) and `agy`
-  (`/media/DATA/tools/antigravity/bin/agy`, 1.6.x). Both support non-interactive print mode (`-p`). Active reviewer
-  and binary paths are configured in `config/paths.json` (Option A: `reviewer` + `reviewers` map), never hard-coded.
+- Reviewer CLIs are configured in local `config/paths.json` (Option A: `reviewer` + `reviewers` map, never
+  hard-coded in specs or scripts); verified read-only flags and CLI versions are recorded in `tools/review/READONLY.md`.
 - The vault is also edited from Obsidian at home: pull first, touch only related pages, never reorganise.
   Adding `wiki/decisions/` is a structural change Daniel approved on 2026-12-21.
 - Installing anything (e.g. `nbstripout`, `jupytext`) needs Daniel's OK at the time.
@@ -62,8 +63,8 @@ Non-goals (for now)
 
 ## 4. Approaches considered
 - **A. Files + a review script (chosen by Daniel, 2026-12-21).** Decisions in the vault; intent/spec in
-  `specs/`; a small script calls the configured reviewer CLI (currently `claude -p`, read-only) with fixed reviewer
-  instructions and file paths; the review is saved as a file. Nothing new to install.
+  `specs/`; a small script calls the configured reviewer CLI in verified read-only mode with fixed reviewer
+  instructions and file paths; the script saves the returned text as a review file. Nothing new to install.
 - B. Same, wrapped as an MCP server. Same result for Daniel, one more server to maintain. Possible later on top of A.
 - C. Orca / T3 Code. GUIs for running several building agents in parallel; do not solve the shared-memory problem
   (each agent keeps its own); desktop apps, T3 is early-stage; need a screen on the lab machine.
@@ -83,7 +84,7 @@ When the intent changes, the file is edited and the commit message says why. No 
 A template lives at `specs/_TEMPLATE.md`.
 
 ### 5.2 Code and analysis in the fork
-- Serious code: `.py` in the package, test-first (TDD), tests under `tests/`.
+- Serious code: `.py` in the package, following the 6-step IDD/SDD/TDD loop in `specs/WORKFLOW.md` (tests under `tests/`).
 - Analysis: Jupyter notebooks in a new top-level `analysis/` folder of the fork. Notebooks call functions from the
   package (which are tested) and draw figures; they hold little logic of their own.
 - Notebooks are committed **without outputs** (tool to strip them chosen and installed later with Daniel's OK).
@@ -123,9 +124,9 @@ Focus: software architecture, important biological concepts, checks.
 **Script** `tools/review/review.py` (Python stdlib, in the repo):
 - Arguments: checkpoint, the task file, and what to review (a commit range in the fork, or vault page paths), plus
   optional `--reviewer` override (defaults to `reviewer` in `config/paths.json`).
-- Calls the configured reviewer CLI (currently `claude -p`) in a verified read-only mode with the repo and the
+- Calls the configured reviewer CLI in a verified read-only mode (with `aav/**` denied) with the repo and the
   vault accessible; the prompt is `REVIEWER.md` + checkpoint name + the list of paths (+ `git diff` of the range
-  for `code`).
+  for `code`). The reviewer only returns plain text; the script is the sole writer of the review file.
 - Writes the review to the vault: `tfm/reviews/YYYY-MM-DD-<slug>-<checkpoint>.md` (reviews are part of the AI-use
   record; `tfm/` already holds the AI-use log), with frontmatter: date, checkpoint, task file, commit(s), reviewer
   name, reviewer version, model (if reported), verdict.
@@ -148,15 +149,16 @@ decision goes to `wiki/decisions/` when it is a project decision, or to the revi
   `raw/` source" gets this exception for `type: decision`).
 
 ## 6. Left to the builder
-- Exact CLI flags for each supported reviewer (`claude`, `agy`) that make it read-only for real (verify edits and
-  shell writes are blocked). Must be **tested**, not assumed.
+- Exact CLI flags for each supported reviewer that make it read-only for real and deny `aav/**` (recorded in
+  `tools/review/READONLY.md`). Must be **tested**, not assumed.
 - Prompt wording in `REVIEWER.md`; output parsing of the verdict.
 - Script language and tests (unit tests for the prompt builder and the verdict parser).
 - File naming details, `specs/_TEMPLATE.md` wording.
 
-## 7. Order of work (for the plan)
-1. Decisions to the vault (folder, index, AGENTS.md rules) + migration of the main agent's memory (list to Daniel first).
-2. `specs/` template + this design as the first spec.
-3. Review script + `REVIEWER.md`, test-first; verify read-only; first real review = this design document.
-4. `analysis/` + `config/` skeleton (no notebook migration yet).
-Then: convert the 97 PDFs (separate task).
+## 7. Order of work (status as of 2026-12-23)
+1. **Done:** Decisions to the vault (`wiki/decisions/`, `AGENTS.md`) + migration of private agent memory.
+2. **Done:** `specs/WORKFLOW.md` + `specs/_TEMPLATE.md` + this design document.
+3. **Done:** Review script (`tools/review/review.py`, TDD), verified read-only flags (`READONLY.md`), `REVIEWER.md`,
+   and first real `intent` review on this design (`tfm/reviews/2026-12-23-agent-workflow-intent.md`).
+4. **Done:** `analysis/` + `config/` skeleton (no notebook migration yet).
+Next: audit the 590 legacy unit tests on code entry, then re-analysis tasks.

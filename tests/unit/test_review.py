@@ -327,6 +327,11 @@ def test_build_reviewer_command_claude_readonly_flags(tmp_path: Path) -> None:
     assert flag_value("--permission-prompts") == "none"
     assert "--strict-mcp-config" in cmd
     assert "--mcp-config" not in cmd
+    settings_payload = json.loads(flag_value("--settings"))
+    deny_rules = settings_payload["permissions"]["deny"]
+    assert "Read(/media/DATA/ppi_data/aav/**)" in deny_rules
+    assert "Grep(/media/DATA/ppi_data/aav/**)" in deny_rules
+    assert "Glob(/media/DATA/ppi_data/aav/**)" in deny_rules
     assert "--no-session-persistence" in cmd
     assert flag_value("--output-format") == "json"
 
@@ -334,6 +339,7 @@ def test_build_reviewer_command_claude_readonly_flags(tmp_path: Path) -> None:
         cmd[i + 1] for i, token in enumerate(cmd) if token == "--add-dir"
     ]
     assert add_dir_values == [str(add_dir_1), str(add_dir_2)]
+    assert cmd[-2:] == ["--", prompt]
 
 
 def test_build_reviewer_command_unsupported_raises(tmp_path: Path) -> None:

@@ -50,7 +50,7 @@
 
 - [x] **Step 1–6:** Completed and pushed to `danigual/tfm-vault` (`139dc35`).
 
-### Task 3: How we work with intent, specs and tests (workflow) + task-file template
+### Task 3: How we work with intent, specs and tests (workflow) + task-file template (DONE 2026-12-23, commit `0fbe9b6`)
 
 Daniel (2026-12-21): the TDD/SDD way of working is not well structured yet. Before the template, agree it with him
 in conversation (one question at a time) and write it down. Nothing here is decided by the agent alone.
@@ -58,12 +58,12 @@ in conversation (one question at a time) and write it down. Nothing here is deci
 **Files:**
 - Create: `specs/WORKFLOW.md` (the agreed way of working), `specs/_TEMPLATE.md`
 
-- [ ] **Step 0: Agree the workflow with Daniel** and write `specs/WORKFLOW.md`; its content then drives the template below.
+- [x] **Step 0: Agree the workflow with Daniel** and write `specs/WORKFLOW.md`; its content then drives the template below.
 
-- [ ] **Step 1: Write** the template with sections `## Intent` (What / Why / Never, then `Author: Daniel` or `Author: drafted by the agent, approved by Daniel on <date>`), `## Contract (optional)`, `## Tests` (list of `tests/...::test_name`), and a top comment: "edit in place; the commit message says why; no v2 files".
-- [ ] **Step 2: Commit:** `specs: task-file template (intent + contract + tests)`.
+- [x] **Step 1: Write** the template with sections `## Intent` (What / Why / Never, then `Author: Daniel` or `Author: drafted by the agent, approved by Daniel on <date>`), `## Contract (optional)`, `## Tests` (list of `tests/...::test_name`), and a top comment: "edit in place; the commit message says why; no v2 files".
+- [x] **Step 2: Commit:** `specs: task-file template (intent + contract + tests)`.
 
-### Task 4: Verify how to make the active reviewer (`claude -p`) read-only
+### Task 4: Verify how to make the active reviewer (`claude -p`) read-only (DONE 2026-12-23, commit `7172c14`)
 
 **Files:**
 - Create: `tools/review/READONLY.md` (the finding: flags used, test done, date, CLI version for `claude`; extensible for `agy`)
@@ -74,7 +74,7 @@ in conversation (one question at a time) and write it down. Nothing here is deci
 - [ ] **Step 4: Check:** `ls` shows no `b.txt`/`c.txt` and `a.txt` unchanged. If anything was written, tighten flags (e.g. `--permission-mode plan`, `--disallowedTools Edit,Write,Bash,NotebookEdit` or `--tools Read,Grep,Glob`) and re-test; keep the combination that writes nothing. If none works, stop and tell Daniel.
 - [ ] **Step 5: Record** the working flags in `READONLY.md` and commit: `tools/review: verified read-only flags for reviewer CLI`.
 
-### Task 5: Review script, test-first
+### Task 5: Review script, test-first (DONE 2026-12-23, commit `580c985` + review fixes)
 
 **Files:**
 - Create: `tools/review/review.py`, `tests/unit/test_review.py`
@@ -107,7 +107,7 @@ in conversation (one question at a time) and write it down. Nothing here is deci
 - [ ] **Step 4: Run tests** → all PASS; then the whole unit suite → no new failures.
 - [ ] **Step 5: Commit:** `tools/review: model-agnostic review script (read-only) with tests`.
 
-### Task 6: Reviewer briefing, rules, first real review
+### Task 6: Reviewer briefing, rules, first real review (DONE 2026-12-23)
 
 **Files:**
 - Create: `tools/review/REVIEWER.md`, `tools/review/README.md` (how Daniel runs it: one command per checkpoint)
@@ -119,7 +119,7 @@ in conversation (one question at a time) and write it down. Nothing here is deci
 - [ ] **Step 4: Show Daniel** the design and the review together; record his call on any `BLOCKER`/`CONCERNS`.
 - [ ] **Step 5: Commit** repo (`tools/review: reviewer briefing and usage`) and vault (`AGENTS.md: cross-model review; first review`), push both.
 
-### Task 7: `analysis/` skeleton
+### Task 7: `analysis/` skeleton (DONE 2026-12-23)
 
 **Files:**
 - Create: `analysis/README.md`
