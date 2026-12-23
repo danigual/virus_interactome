@@ -15,3 +15,5 @@ Testing_pipeline.md
 virus_interactome/scripts/
 .coverage
 config/paths.json
+analysis/**/*.zip
+analysis/**/outputs/
