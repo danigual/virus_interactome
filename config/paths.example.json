@@ -1,5 +1,9 @@
 {
   "vault_dir": "/path/to/tfm-vault",
-  "agy_bin": "/path/to/agy",
-  "data_dir": "/path/to/ppi_data"
+  "data_dir": "/path/to/ppi_data",
+  "reviewer": "claude",
+  "reviewers": {
+    "claude": "/path/to/claude",
+    "agy": "/path/to/agy"
+  }
 }

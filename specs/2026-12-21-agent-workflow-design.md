@@ -1,17 +1,18 @@
 # Design: how the agents work on the TFM (intent + spec + tests, shared decisions, cross-model review)
 
-- Date: 2026-12-21
-- Intent author: Daniel (stated in conversation on 2026-12-21); drafted by the agent, approved by Daniel on 2026-12-21.
-- Data sent to the reviewer: Daniel accepts that the reviewer reads repo, vault and data under `/media/DATA/ppi_data`
-  (what `agy` reads goes to Google); no folder is excluded (2026-12-21).
+- Date: 2026-12-21 (updated 2026-12-23: model-agnostic roles, Gemini orchestrates / Claude reviews, `aav/` excluded)
+- Intent author: Daniel (stated in conversation on 2026-12-21; role swap and model-agnostic clarification on 2026-12-21/22/23); drafted by the agent, approved by Daniel.
+- Data sent to the reviewer: Daniel accepts that the reviewer reads repo, vault and TFM data under `/media/DATA/ppi_data/{adeno,pkv_rf02,tsv_n1}`; `/media/DATA/ppi_data/aav/` is out of TFM scope and **strictly excluded** (never read by any agent).
 - Scope: `virus_interactome` fork (`danigual/virus_interactome`) and the TFM vault (`danigual/tfm-vault`).
 
 ## 1. Intent
 
-**What.** Daniel will work with two agents: the main agent (Claude Code), which builds, and a second agent
-(Antigravity CLI, `agy`, a Gemini model), which **reviews**. The work follows a mix of intent-driven,
-spec-driven and test-driven development. Every decision that matters lives in files both agents (and Daniel)
-can read, under git.
+**What.** Daniel works with a **model-agnostic** multi-role agent workflow: at setup, Daniel assigns which model
+**orchestrates/builds**, which runs **subagents** (e.g., test-writer and test-gap-finder for important code), and
+which **reviews** (from another model family, read-only). Current assignment (since 2026-12-22): Antigravity
+(Gemini) orchestrates and writes; Claude Code (`claude -p`) is the read-only cross-model reviewer. `agy` remains
+a supported reviewer option in config. The work follows a mix of intent-driven, spec-driven and test-driven
+development. Every decision that matters lives in files all agents (and Daniel) can read, under git.
 
 **Why.**
 - A model tends to approve what it wrote itself. A reviewer from another model family, reading the original
@@ -31,7 +32,8 @@ can read, under git.
 3. No data in git (no structures, zips, prediction outputs). `/media/DATA/ppi_data` is never `git add`-ed.
 4. No hard-coded paths or parameters in code or notebooks.
 5. A task is never closed while a reviewer blocker is open, unless Daniel decides it, and that decision is recorded.
-6. No Claude attribution in commits or PRs.
+6. No AI/agent attribution (`Co-Authored-By`, `Claude-Session`, "Generated with…") in commits or PRs.
+7. Never read or touch `/media/DATA/ppi_data/aav/`.
 
 ## 2. Goals and non-goals
 
@@ -43,15 +45,16 @@ Goals
 
 Non-goals (for now)
 - Orca, T3 Code or any multi-agent GUI: they orchestrate several *builders*; here there is one builder and one reviewer.
-- An MCP wrapper around `agy`: no gain over a script today; can be added on top later.
+- An MCP wrapper around the reviewer CLI: no gain over a script today; can be added on top later.
 - Deciding every place where the reviewer enters the workflow beyond the four checkpoints (Daniel: "más adelante").
 - Migrating the existing notebooks: that is part of the re-analysis, done task by task under this workflow.
 - Converting the 97 pending PDFs: next task, after this design.
 
 ## 3. Constraints
 - Lab machine PC-MJR-002, no sudo; heavy things on `/media/DATA`, not on `/`.
-- `agy` 1.6.1 is installed at `/media/DATA/tools/antigravity/bin` and logged in with Daniel's Google account; its
-  quota is Daniel's. Print mode exists (`agy -p`, `--output-format json`, `--mode plan`, `--add-dir`, `--sandbox`).
+- Reviewer CLIs installed on PC-MJR-002: `claude` (`/home/daniel/.local/bin/claude`, 2.1.353) and `agy`
+  (`/media/DATA/tools/antigravity/bin/agy`, 1.6.x). Both support non-interactive print mode (`-p`). Active reviewer
+  and binary paths are configured in `config/paths.json` (Option A: `reviewer` + `reviewers` map), never hard-coded.
 - The vault is also edited from Obsidian at home: pull first, touch only related pages, never reorganise.
   Adding `wiki/decisions/` is a structural change Daniel approved on 2026-12-21.
 - Installing anything (e.g. `nbstripout`, `jupytext`) needs Daniel's OK at the time.
@@ -59,8 +62,8 @@ Non-goals (for now)
 
 ## 4. Approaches considered
 - **A. Files + a review script (chosen by Daniel, 2026-12-21).** Decisions in the vault; intent/spec in
-  `specs/`; a small script calls `agy -p` read-only with fixed reviewer instructions and file paths; the review is
-  saved as a file. Nothing new to install.
+  `specs/`; a small script calls the configured reviewer CLI (currently `claude -p`, read-only) with fixed reviewer
+  instructions and file paths; the review is saved as a file. Nothing new to install.
 - B. Same, wrapped as an MCP server. Same result for Daniel, one more server to maintain. Possible later on top of A.
 - C. Orca / T3 Code. GUIs for running several building agents in parallel; do not solve the shared-memory problem
   (each agent keeps its own); desktop apps, T3 is early-stage; need a screen on the lab machine.
@@ -117,33 +120,36 @@ except an optional, clearly labelled "author's note" that the reviewer is told t
 Not for: bitácora, log, moving files, PDF conversion, one-line fixes.
 Focus: software architecture, important biological concepts, checks.
 
-**Script** `tools/review/review` (Python or shell, in the repo):
-- Arguments: checkpoint, the task file, and what to review (a commit range in the fork, or vault page paths).
-- Calls `agy -p` in a read-only mode with the repo and the vault added as workspace directories; the prompt is
-  `REVIEWER.md` + checkpoint name + the list of paths (+ `git diff` of the range for `code`).
+**Script** `tools/review/review.py` (Python stdlib, in the repo):
+- Arguments: checkpoint, the task file, and what to review (a commit range in the fork, or vault page paths), plus
+  optional `--reviewer` override (defaults to `reviewer` in `config/paths.json`).
+- Calls the configured reviewer CLI (currently `claude -p`) in a verified read-only mode with the repo and the
+  vault accessible; the prompt is `REVIEWER.md` + checkpoint name + the list of paths (+ `git diff` of the range
+  for `code`).
 - Writes the review to the vault: `tfm/reviews/YYYY-MM-DD-<slug>-<checkpoint>.md` (reviews are part of the AI-use
-  record; `tfm/` already holds the AI-use log), with frontmatter: date, checkpoint, task file, commit(s), `agy`
-  version and model, verdict.
+  record; `tfm/` already holds the AI-use log), with frontmatter: date, checkpoint, task file, commit(s), reviewer
+  name, reviewer version, model (if reported), verdict.
 - Verdict: `OK`, `CONCERNS` or `BLOCKER`, each finding with file:line and the reason.
 
-**On demand.** Daniel can (a) run the script himself, (b) ask the main agent to run it, (c) open `agy` directly:
-it already loads `AGENTS.md` through `GEMINI.md`.
+**On demand.** Daniel can (a) run the script himself, (b) ask the orchestrator to run it, (c) open the reviewer CLI
+directly in the vault (`CLAUDE.md` and `GEMINI.md` both load `AGENTS.md`).
 
 **Disagreement.** The main agent shows its work and the review together. If they disagree, Daniel decides; the
 decision goes to `wiki/decisions/` when it is a project decision, or to the review file when it is local.
 
 ### 5.5 Calls made by the agent while writing this (Daniel to check)
 - The task file is optional for `result` and `text` reviews (a finding or a text may not belong to a task).
-- `agy` runs with the vault as its working directory (so `GEMINI.md` → `AGENTS.md` loads) and the repo added.
-- If `agy` fails (quota, timeout, crash) the script says so and writes no review; the main agent tells Daniel and
-  does not treat the checkpoint as passed.
+- The reviewer runs with the vault as its working directory (so `CLAUDE.md` / `GEMINI.md` → `AGENTS.md` loads) and
+  the repo added.
+- If the reviewer fails (auth, quota, timeout, crash) the script says so and writes no review; the orchestrator tells
+  Daniel and does not treat the checkpoint as passed.
 - Reviews and decision pages are written in English, like the rest of the vault.
 - Decision pages may cite a conversation or a bitácora day as their source (the `wiki/` rule "at least one
   `raw/` source" gets this exception for `type: decision`).
 
 ## 6. Left to the builder
-- Exact `agy` flags that make it read-only for real (verify `--mode plan` blocks edits and shell writes; otherwise
-  add `--sandbox` or a settings JSON). Must be **tested**, not assumed.
+- Exact CLI flags for each supported reviewer (`claude`, `agy`) that make it read-only for real (verify edits and
+  shell writes are blocked). Must be **tested**, not assumed.
 - Prompt wording in `REVIEWER.md`; output parsing of the verdict.
 - Script language and tests (unit tests for the prompt builder and the verdict parser).
 - File naming details, `specs/_TEMPLATE.md` wording.
