@@ -133,7 +133,9 @@ class _StatsMixin:
         records: Dict[str, Any] = {}
 
         for _, row in df.iterrows():
-            for prot, partner in [(row["_prot_a"], row["_prot_b"]), (row["_prot_b"], row["_prot_a"])]:
+            prot_a, prot_b = row["_prot_a"], row["_prot_b"]
+            pairs = [(prot_a, prot_b)] if prot_a == prot_b else [(prot_a, prot_b), (prot_b, prot_a)]
+            for prot, partner in pairs:
                 if prot not in records:
                     records[prot] = {"ipsae_vals": [], "pdockq2_vals": [], "partners": {}}
                 ipsae_val = row[ipsae_col] if ipsae_col else np.nan
@@ -222,23 +224,35 @@ class _StatsMixin:
         suffix_self: str = "_a",
         suffix_other: str = "_b",
         on: str = "PPI",
+        model_agg: Optional[str] = "mean",
+        weight_col: Optional[str] = None,
+        ppi_separator: str = "__",
     ) -> pd.DataFrame:
         """
         Compares metrics between two interactome runs (e.g., AF3 vs Boltz2).
 
         Merges the loaded interactome with a second DataFrame on the PPI key,
-        computing the delta for each shared numeric metric.
+        computing the delta for each shared numeric metric. When ``on == "PPI"``,
+        canonicalizes pair order (and paired directional columns) and aggregates
+        multi-rank rows when ``model_agg`` is not ``None``.
 
         Parameters
         ----------
         other_df : pd.DataFrame
-            Second interactome result DataFrame. Must contain a 'PPI' column.
+            Second interactome result DataFrame. Must contain the join key column.
         suffix_self : str
             Suffix appended to columns from the loaded (self) interactome.
         suffix_other : str
             Suffix appended to columns from `other_df`.
         on : str
             Join key column name. Defaults to "PPI".
+        model_agg : str or None
+            Per-PPI aggregation strategy (``"mean"``, ``"max"``, ``"best"``) when
+            ``on == "PPI"``, or ``None`` to skip aggregation. Defaults to ``"mean"``.
+        weight_col : str, optional
+            Column used when ``model_agg == "best"``.
+        ppi_separator : str
+            Separator used in ``PPI`` strings. Defaults to ``"__"``.
 
         Returns
         -------
@@ -250,20 +264,42 @@ class _StatsMixin:
         if on not in other_df.columns:
             raise ValueError(f"Column '{on}' not found in other_df.")
 
+        if on == "PPI":
+            if model_agg is not None:
+                left_df = self._aggregate_df_per_ppi(
+                    self._interactome_data,
+                    model_agg=model_agg,
+                    weight_col=weight_col,
+                    ppi_separator=ppi_separator,
+                )
+                right_df = self._aggregate_df_per_ppi(
+                    other_df,
+                    model_agg=model_agg,
+                    weight_col=weight_col,
+                    ppi_separator=ppi_separator,
+                )
+            else:
+                left_df = self._canonicalize_df(self._interactome_data, ppi_separator=ppi_separator)
+                right_df = self._canonicalize_df(other_df, ppi_separator=ppi_separator)
+        else:
+            left_df = self._interactome_data
+            right_df = other_df
+
         merged = pd.merge(
-            self._interactome_data,
-            other_df,
+            left_df,
+            right_df,
             on=on,
             suffixes=(suffix_self, suffix_other),
             how="inner",
         )
 
-        # Compute deltas for numeric columns that appear in both
-        base_cols = set(self._interactome_data.columns) - {on}
-        other_cols = set(other_df.columns) - {on}
+        # Compute deltas for numeric columns that are numeric in BOTH DataFrames
+        base_cols = set(left_df.columns) - {on}
+        other_cols = set(right_df.columns) - {on}
         shared_numeric = [
             c for c in base_cols & other_cols
-            if pd.api.types.is_numeric_dtype(self._interactome_data[c])
+            if pd.api.types.is_numeric_dtype(left_df[c])
+            and pd.api.types.is_numeric_dtype(right_df[c])
         ]
 
         for col in shared_numeric:
@@ -331,6 +367,18 @@ class _StatsMixin:
             raise ValueError("No valid metric columns found for clustering.")
 
         feature_matrix = df[metric_cols].copy()
+        # Drop columns that are 100% NaN (e.g. msa_depth in AF3 / Boltz-2)
+        all_nan_cols = [c for c in feature_matrix.columns if feature_matrix[c].isna().all()]
+        if all_nan_cols:
+            logger.warning(
+                f"cluster_interactome_by_metrics: dropping all-NaN columns {all_nan_cols}."
+            )
+            feature_matrix = feature_matrix.drop(columns=all_nan_cols)
+            metric_cols = [c for c in metric_cols if c not in all_nan_cols]
+
+        if feature_matrix.empty or not metric_cols:
+            raise ValueError("No non-empty numeric metric columns available for clustering.")
+
         # Drop rows with all-NaN features; impute remaining NaNs with column median
         feature_matrix = feature_matrix.dropna(how="all")
         feature_matrix = feature_matrix.fillna(feature_matrix.median(numeric_only=True))

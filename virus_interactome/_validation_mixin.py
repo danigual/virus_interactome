@@ -16,6 +16,7 @@ class _ValidationMixin:
         id_map: Optional[Dict[str, str]] = None,
         ppi_separator: str = "__",
         model_agg: str = "mean",
+        weight_col: Optional[str] = None,
     ) -> pd.DataFrame:
         """Cross-validate predicted PPIs against a reference PPI database.
 
@@ -54,7 +55,18 @@ class _ValidationMixin:
         if self._interactome_data is None:
             raise RuntimeError("Interactome data not loaded. Set interactome_path first.")
 
-        ppi_df = self._aggregate_per_ppi(model_agg=model_agg)
+        resolved_weight_col = weight_col
+        if model_agg == "best" and resolved_weight_col is None:
+            for candidate in ("ipSAE_AB", "ipSAE", "max_ipSAE", "ipTM", "Best_iLIS"):
+                if candidate in self._interactome_data.columns:
+                    resolved_weight_col = candidate
+                    break
+
+        ppi_df = self._aggregate_per_ppi(
+            model_agg=model_agg,
+            weight_col=resolved_weight_col,
+            ppi_separator=ppi_separator,
+        )
         db_proteins = known_ppis.proteins
 
         def _support(ppi_str: str) -> Optional[bool]:
@@ -80,6 +92,7 @@ class _ValidationMixin:
         group_by: str = "Tier",
         known_ppis: Optional[DatabaseClient] = None,
         ppi_separator: str = "__",
+        id_map: Optional[Dict[str, str]] = None,
     ) -> pd.DataFrame:
         """Summarise cross-validation results as precision / recall / F1 per group.
 
@@ -162,9 +175,12 @@ class _ValidationMixin:
         if known_ppis is not None:
             interactome_proteins: set = set()
             for ppi_str in validated_df["PPI"]:
-                parts = ppi_str.split(ppi_separator, 1)
+                parts = str(ppi_str).split(ppi_separator, 1)
                 if len(parts) == 2:
-                    interactome_proteins.update(parts)
+                    for raw_id in parts:
+                        mapped = id_map.get(raw_id) if id_map is not None else raw_id
+                        if mapped is not None:
+                            interactome_proteins.add(mapped)
 
             n_reachable = sum(
                 1 for pair in known_ppis.ppis

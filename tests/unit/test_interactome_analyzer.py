@@ -247,6 +247,32 @@ class TestSummarizeByProtein:
         with pytest.raises(RuntimeError, match="not loaded"):
             analyzer.summarize_by_protein()
 
+    def test_homodimer_not_double_counted(self, tmp_path):
+        """Homodimer A__A must be counted once for A, not twice."""
+        df = pd.DataFrame({
+            "PPI": ["A__A", "A__B"],
+            "Folder": ["/f/aa", "/f/ab"],
+            "ipSAE_AB": [0.8, 0.2],
+            "pDockQ2_AB": [0.6, 0.4],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        result = analyzer.summarize_by_protein().set_index("protein")
+        # A has 2 interactions: (0.8 + 0.2) / 2 = 0.5 (NOT (0.8 + 0.8 + 0.2) / 3 = 0.6)
+        assert result.at["A", "mean_ipSAE"] == pytest.approx(0.5)
+        assert result.at["A", "max_ipSAE"] == pytest.approx(0.8)
+        assert result.at["A", "mean_pDockQ2"] == pytest.approx(0.5)
+        assert result.at["A", "degree"] == 2
+        assert result.at["A", "best_partner"] == "A"
+        # B has 1 interaction: A__B
+        assert result.at["B", "mean_ipSAE"] == pytest.approx(0.2)
+        assert result.at["B", "mean_pDockQ2"] == pytest.approx(0.4)
+        assert result.at["B", "degree"] == 1
+        assert result.at["B", "best_partner"] == "A"
+
 
 # ---------------------------------------------------------------------------
 # export_to_network
@@ -298,6 +324,111 @@ class TestCompareEngines:
         with pytest.raises(RuntimeError, match="not loaded"):
             analyzer.compare_engines(pd.DataFrame({"PPI": ["a"]}))
 
+    def test_multi_rank_reversed_pair_and_non_numeric_other_col(self, tmp_path):
+        """Multi-rank tables aggregate to 1 row per canonical PPI, align reversed pairs, and skip non-numeric deltas."""
+        self_df = pd.DataFrame({
+            "PPI": ["A__B", "A__B", "A__B", "C__D", "C__D", "C__D"],
+            "Folder": ["/f"] * 6,
+            "ipSAE_AB": [0.6, 0.7, 0.8, 0.4, 0.5, 0.6],
+            "ipSAE_BA": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6],
+            "extra_metric": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        self_df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        # other_df has B__A (reversed) with swapped directional columns + string extra_metric
+        other_df = pd.DataFrame({
+            "PPI": ["B__A", "B__A", "B__A", "C__D", "C__D", "C__D"],
+            "Folder": ["/g"] * 6,
+            "ipSAE_AB": [0.25, 0.35, 0.45, 0.1, 0.2, 0.3],  # B->A for B__A (becomes BA after canonicalization)
+            "ipSAE_BA": [0.3, 0.4, 0.5, 0.1, 0.2, 0.3],     # A->B for B__A (becomes AB after canonicalization)
+            "extra_metric": ["x", "y", "z", "u", "v", "w"],
+        })
+
+        result = analyzer.compare_engines(other_df)
+        # 1 row per canonical PPI (no 3x3 Cartesian product)
+        assert len(result) == 2
+        assert set(result["PPI"]) == {"A__B", "C__D"}
+
+        row_ab = result.set_index("PPI").loc["A__B"]
+        assert row_ab["ipSAE_AB_a"] == pytest.approx(0.7)
+        assert row_ab["ipSAE_AB_b"] == pytest.approx(0.4)
+        assert row_ab["ipSAE_BA_a"] == pytest.approx(0.2)
+        assert row_ab["ipSAE_BA_b"] == pytest.approx(0.35)
+        assert row_ab["delta_ipSAE_AB"] == pytest.approx(0.7 - 0.4)
+        assert row_ab["delta_ipSAE_BA"] == pytest.approx(0.2 - 0.35)
+
+        row_cd = result.set_index("PPI").loc["C__D"]
+        assert row_cd["delta_ipSAE_AB"] == pytest.approx(0.5 - 0.2)
+
+        # String/object column in other_df is skipped without TypeError
+        assert "delta_extra_metric" not in result.columns
+
+    def test_compare_engines_model_agg_best(self, tmp_path):
+        """compare_engines(model_agg='best', weight_col='ipSAE_AB') selects the best canonical rank per PPI."""
+        self_df = pd.DataFrame({
+            "PPI": ["A__B", "A__B", "C__D", "C__D"],
+            "Folder": ["/f"] * 4,
+            "ipSAE_AB": [0.3, 0.9, 0.4, 0.6],
+            "ipSAE_BA": [0.8, 0.2, 0.1, 0.5],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        self_df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        # other_df has reversed B__A: after canonicalization, row 0 has ipSAE_AB=0.7, row 1 has ipSAE_AB=0.2
+        other_df = pd.DataFrame({
+            "PPI": ["B__A", "B__A", "C__D", "C__D"],
+            "Folder": ["/g"] * 4,
+            "ipSAE_AB": [0.15, 0.85, 0.2, 0.5],
+            "ipSAE_BA": [0.7, 0.2, 0.3, 0.4],
+        })
+
+        result = analyzer.compare_engines(
+            other_df, model_agg="best", weight_col="ipSAE_AB"
+        ).set_index("PPI")
+        assert len(result) == 2
+        assert set(result.index) == {"A__B", "C__D"}
+
+        # A__B: self best is (AB=0.9, BA=0.2); other best after swap is (AB=0.7, BA=0.15)
+        assert result.at["A__B", "ipSAE_AB_a"] == pytest.approx(0.9)
+        assert result.at["A__B", "ipSAE_AB_b"] == pytest.approx(0.7)
+        assert result.at["A__B", "delta_ipSAE_AB"] == pytest.approx(0.9 - 0.7)
+        assert result.at["A__B", "delta_ipSAE_BA"] == pytest.approx(0.2 - 0.15)
+
+        # C__D: self best is 0.6; other best is 0.5
+        assert result.at["C__D", "delta_ipSAE_AB"] == pytest.approx(0.6 - 0.5)
+
+    def test_compare_engines_model_agg_none_skips_aggregation(self, tmp_path):
+        """compare_engines(model_agg=None) still canonicalizes B__A -> A__B but does not aggregate rows."""
+        self_df = pd.DataFrame({
+            "PPI": ["A__B", "A__B"],
+            "Folder": ["/f/0", "/f/1"],
+            "ipSAE_AB": [0.4, 0.8],
+            "ipSAE_BA": [0.1, 0.2],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        self_df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        # Single reversed row B__A in other_df -> canonical ipSAE_AB=0.5, ipSAE_BA=0.15
+        other_df = pd.DataFrame({
+            "PPI": ["B__A"],
+            "Folder": ["/g/0"],
+            "ipSAE_AB": [0.15],
+            "ipSAE_BA": [0.5],
+        })
+
+        result = analyzer.compare_engines(other_df, model_agg=None)
+        assert len(result) == 2
+        assert list(result["PPI"]) == ["A__B", "A__B"]
+        assert sorted(result["delta_ipSAE_AB"].tolist()) == pytest.approx([0.4 - 0.5, 0.8 - 0.5])
+        assert sorted(result["delta_ipSAE_BA"].tolist()) == pytest.approx([0.1 - 0.15, 0.2 - 0.15])
+
 
 # ---------------------------------------------------------------------------
 # cluster_interactome_by_metrics
@@ -335,6 +466,82 @@ class TestClusterByMetrics:
         analyzer.interactome_path = str(dummy_interactome_csv)
         with pytest.raises(ValueError, match="Not enough valid rows"):
             analyzer.cluster_interactome_by_metrics(n_clusters=999)
+
+    def test_all_nan_msa_depth_warns_and_succeeds(self, tmp_path, caplog):
+        """AF3/Boltz-2 DataFrame with 100% NaN msa_depth drops it with a WARNING and clusters cleanly."""
+        import logging
+        df = pd.DataFrame({
+            "PPI": [f"P{i}__P{i+1}" for i in range(6)],
+            "Folder": ["/f"] * 6,
+            "ipSAE_AB": [0.1, 0.15, 0.2, 0.8, 0.85, 0.9],
+            "pDockQ2_AB": [0.05, 0.1, 0.12, 0.5, 0.55, 0.6],
+            "pLDDT_mean": [50.0, 52.0, 55.0, 88.0, 90.0, 92.0],
+            "ipTM": [0.1, 0.12, 0.15, 0.82, 0.85, 0.88],
+            "msa_depth": [np.nan] * 6,
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        with caplog.at_level(logging.WARNING):
+            result = analyzer.cluster_interactome_by_metrics(n_clusters=2)
+
+        assert any(
+            rec.levelno == logging.WARNING and "msa_depth" in rec.message
+            for rec in caplog.records
+        )
+        assert "km_cluster" in result.columns
+        assert len(result) == 6
+        assert result["km_cluster"].notna().all()
+        assert result["km_cluster"].nunique() == 2
+
+    def test_explicit_metric_cols_drops_all_nan_and_imputes_partial_nan(self, tmp_path, caplog):
+        """Explicit metric_cols containing an all-NaN column logs WARNING naming it, imputes partial NaNs, and clusters."""
+        import logging
+        df = pd.DataFrame({
+            "PPI": [f"P{i}__P{i+1}" for i in range(6)],
+            "Folder": ["/f"] * 6,
+            "ipSAE_AB": [0.1, 0.15, 0.2, 0.8, 0.85, 0.9],
+            "pDockQ2_AB": [0.05, np.nan, 0.12, 0.5, 0.55, 0.6],
+            "msa_depth": [np.nan] * 6,
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        with caplog.at_level(logging.WARNING):
+            result = analyzer.cluster_interactome_by_metrics(
+                n_clusters=2, metric_cols=["ipSAE_AB", "pDockQ2_AB", "msa_depth"]
+            )
+
+        assert any(
+            rec.levelno == logging.WARNING and "msa_depth" in rec.message
+            for rec in caplog.records
+        )
+        assert "km_cluster" in result.columns
+        assert len(result) == 6
+        assert result["km_cluster"].notna().all()
+        assert result["km_cluster"].nunique() == 2
+
+    def test_all_nan_all_metric_cols_raises(self, tmp_path):
+        """All metric columns being 100% NaN raises ValueError."""
+        df = pd.DataFrame({
+            "PPI": ["A__B", "A__C", "B__C"],
+            "Folder": ["/f"] * 3,
+            "ipSAE_AB": [np.nan, np.nan, np.nan],
+            "pDockQ2_AB": [np.nan, np.nan, np.nan],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        with pytest.raises(ValueError, match="No non-empty numeric metric columns"):
+            analyzer.cluster_interactome_by_metrics(
+                n_clusters=2, metric_cols=["ipSAE_AB", "pDockQ2_AB"]
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -405,18 +612,174 @@ class TestAnalyzerAdditionalProperties:
 # ---------------------------------------------------------------------------
 
 class TestModelsPathSetter:
-    def test_models_path_relocation(self, analyzer_with_data):
-        old = analyzer_with_data.models_path or ""
-        analyzer_with_data.models_path = "/new/root"
-        assert analyzer_with_data.models_path == "/new/root"
-        # Cluster paths updated
-        for p in analyzer_with_data.cluster_data["path"]:
-            assert "/new/root" in str(p) or old == ""
+    def test_models_path_relocation(self, tmp_path):
+        """Relocating models_path replaces only the leading prefix in both cluster_data['path'] and interactome_data['Folder']."""
+        interactome_csv = tmp_path / "interactome_data.csv"
+        pd.DataFrame({
+            "PPI": ["A__B", "A__C"],
+            "Folder": ["/old/root/A__B", "/old/root/sub/old/root/A__C"],
+        }).to_csv(interactome_csv, index=False)
+
+        cluster_csv = tmp_path / "clusters_data.csv"
+        pd.DataFrame({
+            "PPI": ["A__B", "A__C"],
+            "path": ["/old/root/A__B/model_0.cif", "/old/root/sub/old/root/A__C/model_0.cif"],
+            "cluster_id": [0, 0],
+        }).to_csv(cluster_csv, index=False)
+
+        analyzer = InteractomeAnalyzer(output_path=tmp_path)
+        assert analyzer.models_path == "/old/root"
+
+        analyzer.models_path = "/new/root"
+        assert analyzer.models_path == "/new/root"
+        assert list(analyzer.cluster_data["path"]) == [
+            "/new/root/A__B/model_0.cif",
+            "/new/root/sub/old/root/A__C/model_0.cif",
+        ]
+        assert list(analyzer.interactome_data["Folder"]) == [
+            "/new/root/A__B",
+            "/new/root/sub/old/root/A__C",
+        ]
 
     def test_models_path_without_data_raises(self):
         analyzer = InteractomeAnalyzer()
         with pytest.raises(RuntimeError, match="Data not loaded"):
             analyzer.models_path = "/new/root"
+
+    def test_models_path_unloaded_raises_runtime_error_before_empty_value_error(self):
+        """RuntimeError (data not loaded) is raised before ValueError even when _models_path == ''."""
+        analyzer = InteractomeAnalyzer()
+        analyzer._models_path = ""
+        with pytest.raises(RuntimeError, match="Data not loaded"):
+            analyzer.models_path = "/new/root"
+
+    def test_models_path_raises_when_current_empty(self, tmp_path):
+        """Empty _models_path ('') raises ValueError instead of corrupting every path character."""
+        interactome_csv = tmp_path / "interactome_data.csv"
+        pd.DataFrame({"PPI": ["A__B"], "Folder": ["/abs/A__B"]}).to_csv(interactome_csv, index=False)
+        cluster_csv = tmp_path / "clusters_data.csv"
+        cluster_csv.write_text(
+            "PPI,path,cluster_id\n"
+            "A__B,/abs/path/model_0.cif,0\n"
+            "A__B,relative/path/model_1.cif,1\n"
+        )
+        analyzer = InteractomeAnalyzer(output_path=tmp_path)
+        assert analyzer.models_path == ""
+        with pytest.raises(ValueError, match="empty or unset"):
+            analyzer.models_path = "/new/root"
+
+    def test_models_path_raises_when_current_none(self, tmp_path):
+        """Unset _models_path (None, e.g. cluster paths all NaN) raises ValueError."""
+        interactome_csv = tmp_path / "interactome_data.csv"
+        pd.DataFrame({"PPI": ["A__B"], "Folder": ["/old/root/A__B"]}).to_csv(interactome_csv, index=False)
+        cluster_csv = tmp_path / "clusters_data.csv"
+        pd.DataFrame({"PPI": ["A__B"], "path": [np.nan], "cluster_id": [0]}).to_csv(cluster_csv, index=False)
+        analyzer = InteractomeAnalyzer(output_path=tmp_path)
+        assert analyzer.models_path is None
+        with pytest.raises(ValueError, match="empty or unset"):
+            analyzer.models_path = "/new/root"
+
+    def test_models_path_preserves_nan_entries(self, tmp_path):
+        """NaN values in cluster_data['path'] and interactome_data['Folder'] remain NaN (not 'nan')."""
+        interactome_csv = tmp_path / "interactome_data.csv"
+        pd.DataFrame({
+            "PPI": ["A__B", "A__C"],
+            "Folder": ["/old/root/A__B", np.nan],
+        }).to_csv(interactome_csv, index=False)
+
+        cluster_csv = tmp_path / "clusters_data.csv"
+        pd.DataFrame({
+            "PPI": ["A__B", "A__C"],
+            "path": ["/old/root/A__B/model_0.cif", "/old/root/A__C/model_0.cif"],
+            "cluster_id": [0, 0],
+        }).to_csv(cluster_csv, index=False)
+
+        analyzer = InteractomeAnalyzer(output_path=tmp_path)
+        analyzer._cluster_data.loc[1, "path"] = np.nan
+
+        analyzer.models_path = "/new/root"
+        assert analyzer.interactome_data["Folder"].iloc[0] == "/new/root/A__B"
+        assert pd.isna(analyzer.interactome_data["Folder"].iloc[1])
+        assert analyzer.cluster_data["path"].iloc[0] == "/new/root/A__B/model_0.cif"
+        assert pd.isna(analyzer.cluster_data["path"].iloc[1])
+
+
+# ---------------------------------------------------------------------------
+# _canonicalize_ppi & _aggregate_per_ppi — canonicalization & all-NaN safety
+# ---------------------------------------------------------------------------
+
+class TestCanonicalizePPI:
+    def test_single_underscores_in_protein_ids(self):
+        """Protein IDs containing single underscores split only on '__'."""
+        assert InteractomeAnalyzer._canonicalize_ppi("E1B_55K__hexon") == ("E1B_55K__hexon", False)
+        assert InteractomeAnalyzer._canonicalize_ppi("hexon__E1B_55K") == ("E1B_55K__hexon", True)
+
+    def test_homodimer_not_swapped(self):
+        assert InteractomeAnalyzer._canonicalize_ppi("A__A") == ("A__A", False)
+
+    def test_without_separator_returned_unchanged(self):
+        assert InteractomeAnalyzer._canonicalize_ppi("single_protein_id") == ("single_protein_id", False)
+
+    def test_custom_separator(self):
+        assert InteractomeAnalyzer._canonicalize_ppi("Z:A", sep=":") == ("A:Z", True)
+        assert InteractomeAnalyzer._canonicalize_ppi("A:Z", sep=":") == ("A:Z", False)
+
+
+class TestAggregatePerPPI:
+    def test_best_handles_all_nan_group_and_canonicalizes_swapped_columns(self, tmp_path):
+        """model_agg='best' canonicalizes B__A -> A__B (swapping ORF_A/B and directional metrics) and falls back on all-NaN weight."""
+        df = pd.DataFrame({
+            "PPI": ["B__A", "B__A", "C__D", "C__D"],
+            "Folder": ["/f/ba0", "/f/ba1", "/f/cd0", "/f/cd1"],
+            "ORF_A": ["orfB", "orfB", "orfC", "orfC"],
+            "ORF_B": ["orfA", "orfA", "orfD", "orfD"],
+            "ipSAE_AB": [0.2, 0.7, np.nan, np.nan],
+            "ipSAE_BA": [0.9, 0.3, 0.5, 0.9],
+            "pDockQ2_A": [0.1, 0.6, 0.3, 0.7],
+            "pDockQ2_B": [0.8, 0.4, 0.4, 0.8],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        result = analyzer._aggregate_per_ppi(model_agg="best", weight_col="ipSAE_AB").set_index("PPI")
+        assert set(result.index) == {"A__B", "C__D"}
+
+        # After swapping B__A -> A__B BEFORE selecting best by ipSAE_AB:
+        # Row 0 has canonical ipSAE_AB = 0.9 (was ipSAE_BA) > Row 1's 0.3
+        row_ab = result.loc["A__B"]
+        assert row_ab["ORF_A"] == "orfA"
+        assert row_ab["ORF_B"] == "orfB"
+        assert row_ab["ipSAE_AB"] == pytest.approx(0.9)
+        assert row_ab["ipSAE_BA"] == pytest.approx(0.2)
+        assert row_ab["pDockQ2_A"] == pytest.approx(0.8)
+        assert row_ab["pDockQ2_B"] == pytest.approx(0.1)
+
+        # All-NaN weight group falls back to first row without crashing
+        row_cd = result.loc["C__D"]
+        assert pd.isna(row_cd["ipSAE_AB"])
+        assert row_cd["ipSAE_BA"] == pytest.approx(0.5)
+
+    def test_mean_merges_reversed_pairs_with_swapped_direction(self, tmp_path):
+        """model_agg='mean' merges A__B and B__A after swapping B__A's directional columns."""
+        df = pd.DataFrame({
+            "PPI": ["A__B", "B__A"],
+            "Folder": ["/f/ab", "/f/ba"],
+            "ipSAE_AB": [0.8, 0.4],
+            "ipSAE_BA": [0.2, 0.6],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        analyzer = InteractomeAnalyzer()
+        analyzer.interactome_path = str(csv)
+
+        result = analyzer._aggregate_per_ppi(model_agg="mean")
+        assert len(result) == 1
+        assert result["PPI"].iloc[0] == "A__B"
+        # B__A swaps to ipSAE_AB=0.6, ipSAE_BA=0.4 -> means are (0.8+0.6)/2=0.7 and (0.2+0.4)/2=0.3
+        assert result["ipSAE_AB"].iloc[0] == pytest.approx(0.7)
+        assert result["ipSAE_BA"].iloc[0] == pytest.approx(0.3)
 
 
 # ---------------------------------------------------------------------------
@@ -988,6 +1351,48 @@ class TestComputeNetworkProperties:
         assert "failed to converge" in caplog.text
         assert result["eigenvector_centrality"].isna().all()
 
+    def test_weighted_diamond_betweenness_routes_through_strong_edges(self, tmp_path):
+        """Diamond A-B-D (w=0.9) vs A-C-D (w=0.1): shortest path uses distance=1/w so B has higher betweenness than C."""
+        ppis = ["A__B", "B__D", "A__C", "C__D"]
+        weights = [0.9, 0.9, 0.1, 0.1]
+        a = _make_analyzer(tmp_path, ppis, weights)
+        result = a.compute_network_properties().set_index("protein")
+
+        # Shortest A-D path goes exclusively via B (distance 2/0.9 vs 2/0.1)
+        assert result.at["B", "betweenness_centrality"] > result.at["C", "betweenness_centrality"]
+        assert result.at["B", "betweenness_centrality"] == pytest.approx(1.0 / 3.0, abs=1e-4)
+        assert result.at["C", "betweenness_centrality"] == pytest.approx(0.0)
+        assert bool(result.at["B", "is_bottleneck"]) is True
+        assert bool(result.at["C", "is_bottleneck"]) is False
+        # Strength weights preserved for weighted_degree
+        assert result.at["B", "weighted_degree"] == pytest.approx(1.8)
+        assert result.at["C", "weighted_degree"] == pytest.approx(0.2)
+
+    def test_homodimer_self_loop_excluded_by_default_and_optional(self, tmp_path):
+        """Homodimer A__A is skipped by default (include_self_loops=False) and included when True."""
+        ppis = ["A__A", "A__B", "A__C"]
+        weights = [0.9, 0.5, 0.5]
+        a = _make_analyzer(tmp_path, ppis, weights)
+
+        default_res = a.compute_network_properties().set_index("protein")
+        assert default_res.at["A", "degree"] == 2
+        assert default_res.at["A", "weighted_degree"] == pytest.approx(1.0)
+
+        with_loops = a.compute_network_properties(include_self_loops=True).set_index("protein")
+        assert with_loops.at["A", "degree"] == 4
+        assert with_loops.at["A", "weighted_degree"] == pytest.approx(1.0 + 2 * 0.9)
+
+    def test_nan_and_zero_weight_edges_skipped_with_negative_min_weight(self, tmp_path):
+        """NaN and non-positive weights are skipped cleanly even when min_weight=-1.0."""
+        ppis = ["A__B", "B__C", "A__D"]
+        weights = [0.8, np.nan, 0.0]
+        a = _make_analyzer(tmp_path, ppis, weights)
+
+        result = a.compute_network_properties(min_weight=-1.0).set_index("protein")
+        assert set(result.index) == {"A", "B"}
+        assert result.at["B", "degree"] == 1
+        assert result.at["B", "weighted_degree"] == pytest.approx(0.8)
+
 
 class TestPlotNetwork:
 
@@ -1079,10 +1484,13 @@ class TestValidateAgainstDatabase:
         assert pd.isna(result.loc[result["PPI"] == "A__X", "experimental_support"].item())
 
     def test_order_independent_lookup(self, tmp_path):
+        """Input 'B__A' matches ('A', 'B') in known_ppis and appears under canonical 'A__B'."""
         a = _make_validated_analyzer(tmp_path, ["B__A"], ["Tier 1"])
         client = _make_db_client(tmp_path, [("A", "B")])
         result = a.validate_against_database(client)
-        assert result.loc[result["PPI"] == "B__A", "experimental_support"].item() is True
+        assert len(result) == 1
+        assert result["PPI"].item() == "A__B"
+        assert result.loc[result["PPI"] == "A__B", "experimental_support"].item() is True
 
     def test_id_map_applied(self, tmp_path):
         a = _make_validated_analyzer(tmp_path, ["orf1__orf2"], ["Tier 1"])
@@ -1121,6 +1529,74 @@ class TestValidateAgainstDatabase:
         client = _make_db_client(tmp_path, [("A", "B")])
         result = a.validate_against_database(client)
         assert "Tier" in result.columns
+
+    def test_model_agg_best_auto_and_explicit_weight_col(self, tmp_path):
+        """model_agg='best' auto-resolves ipSAE_AB by default and respects explicit weight_col."""
+        df = pd.DataFrame({
+            "PPI": ["A__B", "A__B"],
+            "Folder": ["/f/r0", "/f/r1"],
+            "ipSAE_AB": [0.2, 0.85],
+            "Best_iLIS": [0.9, 0.1],
+            "Tier": ["Low Confidence", "Tier 1 (High Confidence)"],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        a = InteractomeAnalyzer()
+        a.interactome_path = str(csv)
+        client = _make_db_client(tmp_path, [("A", "B")])
+
+        # Auto-resolved weight_col prioritizes ipSAE_AB -> selects row 1
+        res_auto = a.validate_against_database(client, model_agg="best")
+        assert len(res_auto) == 1
+        assert res_auto["ipSAE_AB"].item() == pytest.approx(0.85)
+        assert res_auto["Tier"].item() == "Tier 1 (High Confidence)"
+        assert res_auto["experimental_support"].item() is True
+
+        # Explicit weight_col='Best_iLIS' -> selects row 0
+        res_explicit = a.validate_against_database(client, model_agg="best", weight_col="Best_iLIS")
+        assert len(res_explicit) == 1
+        assert res_explicit["Best_iLIS"].item() == pytest.approx(0.9)
+        assert res_explicit["Tier"].item() == "Low Confidence"
+
+    def test_model_agg_best_auto_resolve_prefers_iptm_over_best_ilis(self, tmp_path):
+        """When ipSAE columns are absent, auto-resolve picks ipTM before Best_iLIS."""
+        df = pd.DataFrame({
+            "PPI": ["A__B", "A__B"],
+            "Folder": ["/f/r0", "/f/r1"],
+            "ipTM": [0.3, 0.85],
+            "Best_iLIS": [0.95, 0.1],
+            "Tier": ["Low Confidence", "Tier 1 (High Confidence)"],
+        })
+        csv = tmp_path / "interactome_data.csv"
+        df.to_csv(csv, index=False)
+        a = InteractomeAnalyzer()
+        a.interactome_path = str(csv)
+        client = _make_db_client(tmp_path, [("A", "B")])
+
+        res = a.validate_against_database(client, model_agg="best")
+        assert len(res) == 1
+        assert res["ipTM"].item() == pytest.approx(0.85)
+        assert res["Best_iLIS"].item() == pytest.approx(0.1)
+        assert res["Tier"].item() == "Tier 1 (High Confidence)"
+        assert res["experimental_support"].item() is True
+
+    def test_reversed_duplicates_collapse_no_tp_double_count(self, tmp_path):
+        """A__B and B__A collapse to 1 canonical PPI so TP is never double-counted."""
+        a = _make_validated_analyzer(
+            tmp_path, ["A__B", "B__A"], ["Tier 1", "Tier 1"], ipsae_vals=[0.7, 0.9]
+        )
+        client = _make_db_client(tmp_path, [("A", "B")])
+        validated = a.validate_against_database(client)
+        assert len(validated) == 1
+        assert validated["PPI"].item() == "A__B"
+        assert validated["experimental_support"].item() is True
+
+        summary = a.validation_summary(validated, known_ppis=client)
+        overall = summary[summary["Tier"] == "Overall"].iloc[0]
+        assert overall["n_supported"] == 1
+        assert overall["n_reachable_experimental"] == 1
+        assert overall["recall"] == pytest.approx(1.0)
+        assert overall["recall"] <= 1.0
 
 
 # ---------------------------------------------------------------------------
@@ -1211,6 +1687,61 @@ class TestValidationSummary:
         overall = result[result["Tier"] == "Overall"].iloc[0]
         assert overall["recall"] == pytest.approx(0.0)
         assert pd.isna(overall["f1"])
+
+    def test_id_map_gives_exact_reachable_recall_and_f1(self, tmp_path):
+        """End-to-end validate_against_database + validation_summary with id_map computes exact recall and F1."""
+        a = _make_validated_analyzer(
+            tmp_path,
+            ppis=["orf1__orf2", "orf1__orf3", "orf2__orf3"],
+            tiers=["Tier 1", "Tier 1", "Tier 2"],
+            ipsae_vals=[0.8, 0.7, 0.5],
+        )
+        id_map = {"orf1": "P1", "orf2": "P2", "orf3": "P3"}
+        # P1-P2 and P2-P3 are reachable; P1-P9 is unreachable (P9 not in interactome)
+        client = _make_db_client(tmp_path, [("P1", "P2"), ("P2", "P3"), ("P1", "P9")])
+
+        validated = a.validate_against_database(client, id_map=id_map)
+        summary = a.validation_summary(validated, known_ppis=client, id_map=id_map)
+
+        tier1 = summary[summary["Tier"] == "Tier 1"].iloc[0]
+        assert tier1["n_reachable_experimental"] == 2
+        assert tier1["n_supported"] == 1
+        assert tier1["precision"] == pytest.approx(0.5)
+        assert tier1["recall"] == pytest.approx(0.5)
+        assert tier1["f1"] == pytest.approx(0.5)
+
+        tier2 = summary[summary["Tier"] == "Tier 2"].iloc[0]
+        assert tier2["n_reachable_experimental"] == 2
+        assert tier2["n_supported"] == 1
+        assert tier2["precision"] == pytest.approx(1.0)
+        assert tier2["recall"] == pytest.approx(0.5)
+        assert tier2["f1"] == pytest.approx(2.0 / 3.0)
+
+        overall = summary[summary["Tier"] == "Overall"].iloc[0]
+        assert overall["n_reachable_experimental"] == 2
+        assert overall["n_supported"] == 2
+        assert overall["precision"] == pytest.approx(2.0 / 3.0)
+        assert overall["recall"] == pytest.approx(1.0)
+        assert overall["f1"] == pytest.approx(0.8)
+
+    def test_id_map_ignores_unmapped_and_none_entries(self, tmp_path):
+        """Unmapped ORFs or None values in id_map are ignored cleanly when computing n_reachable_experimental."""
+        a = _make_validated_analyzer(
+            tmp_path,
+            ppis=["orf1__orf2", "orf1__orf4", "orf2__orf5"],
+            tiers=["Tier 1", "Tier 1", "Tier 1"],
+        )
+        # orf4 explicitly maps to None; orf5 is absent from id_map
+        id_map = {"orf1": "P1", "orf2": "P2", "orf4": None}
+        client = _make_db_client(tmp_path, [("P1", "P2"), ("P1", "P9")])
+
+        validated = a.validate_against_database(client, id_map=id_map)
+        summary = a.validation_summary(validated, known_ppis=client, id_map=id_map)
+        overall = summary[summary["Tier"] == "Overall"].iloc[0]
+        assert overall["n_reachable_experimental"] == 1
+        assert overall["n_supported"] == 1
+        assert overall["recall"] == pytest.approx(1.0)
+        assert overall["f1"] == pytest.approx(1.0)
 
 
 # ---------------------------------------------------------------------------

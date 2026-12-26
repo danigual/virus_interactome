@@ -18,6 +18,7 @@ class _NetworkMixin:
         min_weight: float,
         ppi_separator: str,
         model_agg: str,
+        include_self_loops: bool = False,
     ) -> Any:
         """Build a weighted undirected NetworkX graph from _interactome_data."""
         try:
@@ -28,18 +29,30 @@ class _NetworkMixin:
         if weight_col not in self._interactome_data.columns:
             raise ValueError(f"Column '{weight_col}' not found in interactome data.")
 
-        ppi_df = self._aggregate_per_ppi(model_agg=model_agg, weight_col=weight_col)
+        ppi_df = self._aggregate_per_ppi(
+            model_agg=model_agg,
+            weight_col=weight_col,
+            ppi_separator=ppi_separator,
+        )
 
         G = nx.Graph()
+        min_positive = max(min_weight, 0.0)
         for _, row in ppi_df.iterrows():
             parts = str(row["PPI"]).split(ppi_separator, 1)
             if len(parts) != 2:
                 logger.warning(f"Cannot parse PPI '{row['PPI']}' with separator '{ppi_separator}'. Skipping.")
                 continue
             source, target = parts
-            w = float(row[weight_col]) if not pd.isna(row[weight_col]) else 0.0
-            if w > min_weight:
-                G.add_edge(source, target, weight=w)
+            if not include_self_loops and source == target:
+                continue
+            raw_w = row[weight_col]
+            if pd.isna(raw_w):
+                continue
+            w = float(raw_w)
+            if not np.isfinite(w):
+                continue
+            if w > min_positive:
+                G.add_edge(source, target, weight=w, distance=1.0 / w)
 
         return G
 
@@ -49,6 +62,7 @@ class _NetworkMixin:
         min_weight: float = 0.0,
         ppi_separator: str = "__",
         model_agg: str = "mean",
+        include_self_loops: bool = False,
     ) -> pd.DataFrame:
         """Compute graph-theory metrics for every protein in the interactome.
 
@@ -94,7 +108,13 @@ class _NetworkMixin:
         if self._interactome_data is None:
             raise RuntimeError("Interactome data not loaded. Set interactome_path first.")
 
-        G = self._build_ppi_graph(weight_col, min_weight, ppi_separator, model_agg)
+        G = self._build_ppi_graph(
+            weight_col,
+            min_weight,
+            ppi_separator,
+            model_agg,
+            include_self_loops=include_self_loops,
+        )
 
         if G.number_of_nodes() == 0:
             logger.warning("compute_network_properties: graph has no nodes after filtering.")
@@ -109,7 +129,7 @@ class _NetworkMixin:
 
         degrees = dict(G.degree())
         weighted_degrees = dict(G.degree(weight="weight"))
-        betweenness = nx.betweenness_centrality(G, weight="weight", normalized=True)
+        betweenness = nx.betweenness_centrality(G, weight="distance", normalized=True)
         closeness = nx.closeness_centrality(G)
 
         try:
@@ -165,6 +185,7 @@ class _NetworkMixin:
         label_top_n: int = 5,
         output_path: Optional[Union[str, Path]] = None,
         title: str = "Interactome Network",
+        include_self_loops: bool = False,
     ) -> None:
         """Visualise the PPI network using a force-directed spring layout.
 
@@ -217,9 +238,16 @@ class _NetworkMixin:
                 min_weight=min_weight,
                 ppi_separator=ppi_separator,
                 model_agg=model_agg,
+                include_self_loops=include_self_loops,
             )
 
-        G = self._build_ppi_graph(weight_col, min_weight, ppi_separator, model_agg)
+        G = self._build_ppi_graph(
+            weight_col,
+            min_weight,
+            ppi_separator,
+            model_agg,
+            include_self_loops=include_self_loops,
+        )
         _plot_network_figure(
             G, network_df,
             color_by=color_by, size_by=size_by,

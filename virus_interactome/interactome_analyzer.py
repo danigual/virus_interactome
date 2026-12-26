@@ -2,7 +2,7 @@ import os
 import logging
 import pandas as pd
 import numpy as np
-from typing import Optional, Union
+from typing import List, Optional, Tuple, Union
 from pathlib import Path
 
 from .plotting import (
@@ -52,6 +52,7 @@ class InteractomeAnalyzer(_PeptidePipelineMixin, _StatsMixin, _NetworkMixin, _Va
         self,
         model_agg: str = "mean",
         weight_col: Optional[str] = None,
+        ppi_separator: str = "__",
     ) -> pd.DataFrame:
         """Collapse multiple model-rank rows into one row per PPI.
 
@@ -63,11 +64,13 @@ class InteractomeAnalyzer(_PeptidePipelineMixin, _StatsMixin, _NetworkMixin, _Va
             ``"best"`` — keep the single rank row with the highest ``weight_col``.
         weight_col : str, optional
             Required only for ``model_agg="best"``.
+        ppi_separator : str
+            Delimiter separating the two protein IDs in ``PPI``. Defaults to ``"__"``.
 
         Returns
         -------
         pd.DataFrame
-            One row per unique PPI with string meta columns preserved and
+            One row per unique canonical PPI with string meta columns preserved and
             numeric columns aggregated.
 
         Raises
@@ -80,8 +83,72 @@ class InteractomeAnalyzer(_PeptidePipelineMixin, _StatsMixin, _NetworkMixin, _Va
         if self._interactome_data is None:
             raise RuntimeError("Interactome data not loaded. Set interactome_path first.")
 
-        df = self._interactome_data.copy()
+        return self._aggregate_df_per_ppi(
+            self._interactome_data,
+            model_agg=model_agg,
+            weight_col=weight_col,
+            ppi_separator=ppi_separator,
+        )
 
+    @staticmethod
+    def _canonicalize_ppi(ppi: str, sep: str = "__") -> Tuple[str, bool]:
+        """Return ``(canonical_ppi, was_swapped)`` with protein IDs sorted alphabetically."""
+        s = str(ppi)
+        parts = s.split(sep, 1)
+        if len(parts) == 2 and parts[0] > parts[1]:
+            return f"{parts[1]}{sep}{parts[0]}", True
+        return s, False
+
+    @classmethod
+    def _canonicalize_df(cls, df: pd.DataFrame, ppi_separator: str = "__") -> pd.DataFrame:
+        """Canonicalize ``PPI`` strings and swap paired directional columns for reversed rows."""
+        work = df.copy()
+        if "PPI" not in work.columns or work.empty:
+            return work
+
+        canon_pairs = [cls._canonicalize_ppi(v, sep=ppi_separator) for v in work["PPI"]]
+        work["PPI"] = [p[0] for p in canon_pairs]
+        swapped_mask = np.array([p[1] for p in canon_pairs], dtype=bool)
+        if not swapped_mask.any():
+            return work
+
+        # Identify paired directional columns to swap on reversed rows
+        col_set = set(work.columns)
+        swap_pairs: List[Tuple[str, str]] = []
+        seen_cols: set = set()
+        if "ORF_A" in col_set and "ORF_B" in col_set:
+            swap_pairs.append(("ORF_A", "ORF_B"))
+            seen_cols.update(("ORF_A", "ORF_B"))
+        for col in work.columns:
+            if col in seen_cols:
+                continue
+            if col.endswith("_AB"):
+                partner = f"{col[:-3]}_BA"
+                if partner in col_set:
+                    swap_pairs.append((col, partner))
+                    seen_cols.update((col, partner))
+            elif col.endswith("_A") and not col.endswith("_BA"):
+                partner = f"{col[:-2]}_B"
+                if partner in col_set:
+                    swap_pairs.append((col, partner))
+                    seen_cols.update((col, partner))
+
+        for col_a, col_b in swap_pairs:
+            vals_a = work.loc[swapped_mask, col_a].copy()
+            work.loc[swapped_mask, col_a] = work.loc[swapped_mask, col_b].values
+            work.loc[swapped_mask, col_b] = vals_a.values
+
+        return work
+
+    @classmethod
+    def _aggregate_df_per_ppi(
+        cls,
+        df: pd.DataFrame,
+        model_agg: str = "mean",
+        weight_col: Optional[str] = None,
+        ppi_separator: str = "__",
+    ) -> pd.DataFrame:
+        """Aggregate a multi-rank interactome DataFrame to one row per canonical PPI."""
         if model_agg not in ("mean", "max", "best"):
             raise ValueError(f"model_agg must be 'mean', 'max', or 'best'. Got: '{model_agg}'")
         if model_agg == "best" and (weight_col is None or weight_col not in df.columns):
@@ -89,19 +156,25 @@ class InteractomeAnalyzer(_PeptidePipelineMixin, _StatsMixin, _NetworkMixin, _Va
                 f"model_agg='best' requires a valid weight_col. Got: '{weight_col}'"
             )
 
+        work = cls._canonicalize_df(df, ppi_separator=ppi_separator).reset_index(drop=True)
+
         num_cols = [
-            c for c in df.columns
-            if c not in self._META_COLS and pd.api.types.is_numeric_dtype(df[c])
+            c for c in work.columns
+            if c not in cls._META_COLS and pd.api.types.is_numeric_dtype(work[c])
         ]
-        meta_present = [c for c in df.columns if c != "PPI" and c not in num_cols]
+        meta_present = [c for c in work.columns if c != "PPI" and c not in num_cols]
 
         if model_agg == "best":
-            return df.loc[df.groupby("PPI")[weight_col].idxmax()].reset_index(drop=True)
+            selected_indices = []
+            for _, grp in work.groupby("PPI", sort=False):
+                valid = grp[weight_col].dropna()
+                selected_indices.append(valid.idxmax() if not valid.empty else grp.index[0])
+            return work.loc[selected_indices].reset_index(drop=True)
 
-        meta = df.groupby("PPI")[meta_present].first().reset_index() if meta_present \
-            else df.groupby("PPI")[[]].first().reset_index()
-        agg_fn = df.groupby("PPI")[num_cols].mean() if model_agg == "mean" \
-            else df.groupby("PPI")[num_cols].max()
+        meta = work.groupby("PPI")[meta_present].first().reset_index() if meta_present \
+            else work.groupby("PPI")[[]].first().reset_index()
+        agg_fn = work.groupby("PPI")[num_cols].mean() if model_agg == "mean" \
+            else work.groupby("PPI")[num_cols].max()
         return meta.merge(agg_fn.reset_index(), on="PPI")
 
     def __init__(
@@ -409,17 +482,33 @@ class InteractomeAnalyzer(_PeptidePipelineMixin, _StatsMixin, _NetworkMixin, _Va
         """
         if self._cluster_data is None or self._interactome_data is None:
             raise RuntimeError("Cannot update models_path: Data not loaded. Set interactome_path and cluster_path first.")
-        
-        old_path = self._models_path if self._models_path else ""
-        logger.info(f"Relocating models: replacing '{old_path}' with '{new_model_path}'")
-        
-        # Update Cluster Data (regex=False: treat path separators as literals)
-        if "path" in self._cluster_data.columns:
-            self._cluster_data["path"] = self._cluster_data["path"].astype(str).str.replace(old_path, new_model_path, regex=False)
 
-        # Update Interactome Data
+        if not self._models_path:
+            raise ValueError(
+                "Cannot relocate models_path: current models_path is empty or unset."
+            )
+
+        old_path = self._models_path
+        old_trimmed = old_path.rstrip("/\\")
+        logger.info(f"Relocating models: replacing leading '{old_path}' with '{new_model_path}'")
+
+        def _replace_prefix(val):
+            if pd.isna(val):
+                return val
+            s = str(val)
+            if s == old_path or s == old_trimmed:
+                return new_model_path
+            if s.startswith(old_trimmed + "/") or s.startswith(old_trimmed + "\\"):
+                return new_model_path.rstrip("/\\") + s[len(old_trimmed):]
+            return s
+
+        # Update Cluster Data (prefix-only, preserving NaNs)
+        if "path" in self._cluster_data.columns:
+            self._cluster_data["path"] = self._cluster_data["path"].map(_replace_prefix)
+
+        # Update Interactome Data (prefix-only, preserving NaNs)
         if "Folder" in self._interactome_data.columns:
-            self._interactome_data["Folder"] = self._interactome_data["Folder"].astype(str).str.replace(old_path, new_model_path, regex=False)
+            self._interactome_data["Folder"] = self._interactome_data["Folder"].map(_replace_prefix)
         
         self._models_path = new_model_path
         logger.info(f"Path relocation complete. New root: {self._models_path}")
