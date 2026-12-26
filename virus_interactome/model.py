@@ -4,7 +4,7 @@ from enum import Enum, auto
 from pathlib import Path
 import numpy as np
 from moleculekit.molecule import Molecule
-from virus_interactome.utils import load_json
+from virus_interactome.utils import _COLABFOLD_STATE_RE, load_json
 import pandas as pd
 
 # ── Supporting types ──────────────────────────────────────────────────────────
@@ -232,20 +232,37 @@ class Model:
 
     # ── private helpers ───────────────────────────────────────────────────────
     def _get_id_from_path(self) -> str:
+        stem = self._model_path.stem
         if self._engine == Engine.AF3:
-            return self._model_path.stem.split("_model_")[0].split("fold_")[0]
+            return stem.rsplit("_model_", 1)[0].removeprefix("fold_")
         elif self._engine == Engine.COLABFOLD:
-            return self._model_path.stem.split("_unrelaxed_")[0].split("_relaxed")[0]
+            return _COLABFOLD_STATE_RE.split(stem, maxsplit=1)[0]
         elif self._engine == Engine.BOLTZ:
-            return self._model_path.stem.split("_model_")[0]
+            return stem.rsplit("_model_", 1)[0]
+        return stem
 
     def _get_model_num_from_path(self) -> int | None:
-        if self._engine == Engine.AF3:
-            return int(self._model_path.stem.split("_model_")[1].split("_")[0])
-        elif self._engine == Engine.COLABFOLD:
-            return int(self._model_path.stem.split("_rank_")[1].split("_")[0])
-        elif self._engine == Engine.BOLTZ:
-            return int(self._model_path.stem.split("_model_")[1].split(".")[0])
+        """Extract model index (0-based for AF3/Boltz) or 1-based rank for ColabFold.
+
+        For ColabFold, returns the 1-based rank from ``_rank_<N>_`` (1 = best-ranked
+        model). Returns ``None`` if the filename does not contain the expected token
+        or if the token is not an integer.
+        """
+        stem = self._model_path.stem
+        try:
+            if self._engine in (Engine.AF3, Engine.BOLTZ):
+                if "_model_" not in stem:
+                    return None
+                token = stem.rsplit("_model_", 1)[1].split("_")[0].split(".")[0]
+                return int(token)
+            elif self._engine == Engine.COLABFOLD:
+                if "_rank_" not in stem:
+                    return None
+                token = stem.rsplit("_rank_", 1)[1].split("_")[0]
+                return int(token)
+        except (IndexError, ValueError):
+            return None
+        return None
 
     def _resolve_extra_files(self) -> dict[str, Path]:
         """
@@ -255,16 +272,21 @@ class Model:
         parent = self._model_path.parent
         stem = self._model_path.stem
         if self._engine == Engine.AF3:
-            score_stem = stem.replace("_model_", "_full_data_")
-            summary_stem = stem.replace("_model_", "_summary_confidences_")
+            if "_model_" in stem:
+                prefix, suffix = stem.rsplit("_model_", 1)
+                score_stem = f"{prefix}_full_data_{suffix}"
+                summary_stem = f"{prefix}_summary_confidences_{suffix}"
+            else:
+                score_stem = f"{stem}_full_data"
+                summary_stem = f"{stem}_summary_confidences"
             return {
                 "scores": parent / f"{score_stem}.json",
                 "summary": parent / f"{summary_stem}.json",
             }
         elif self._engine == Engine.COLABFOLD:
-            stem = stem.replace("unrelaxed", "scores").replace("relaxed", "scores")  # e.g. "myprotein_scores_rank_001_..."
+            score_stem = _COLABFOLD_STATE_RE.sub("_scores_", stem, count=1)
             return {
-                "scores": parent / f"{stem}.json",
+                "scores": parent / f"{score_stem}.json",
             }
         elif self._engine == Engine.BOLTZ:
             return {
@@ -273,6 +295,7 @@ class Model:
                 "plddt":  parent / f"plddt_{stem}.npz",
                 "pde":    parent / f"pde_{stem}.npz",
             }
+        return {}
 
     def _load_data(self) -> tuple[ModelMetrics, ModelData]:
         """Dispatch to the right parser based on engine."""
@@ -283,9 +306,11 @@ class Model:
         }
         return parsers[self._engine]()
 
-    def _load_af3_metrics(self) -> ModelMetrics:
+    def _load_af3_metrics(self) -> tuple[ModelMetrics, ModelData]:
         full_data = load_json(self._extra_files["scores"])
         summary_data = load_json(self._extra_files["summary"])
+        if "pae" not in full_data:
+            raise KeyError("Missing required 'pae' key in AF3 full_data JSON")
         token_chain_ids = np.array(full_data.get("token_chain_ids"))
         atom_chain_ids = np.array(full_data.get("atom_chain_ids"))
         
@@ -298,19 +323,26 @@ class Model:
         
         chain_boundaries = {}
         chain_boundaries_by_atom = {}
-        for chain_id in np.unique(token_chain_ids):
-            chain_indexes = np.where(np.array(chain_by_res) == chain_id)
+        for chain_id in np.unique(chain_by_res):
+            chain_indexes = np.where(np.array(chain_by_res) == chain_id)[0]
             chain_boundaries[str(chain_id)] = (int(np.min(chain_indexes)), int(np.max(chain_indexes)))
             
-            atom_chain_indexes = np.where(atom_chain_ids == chain_id)
-            chain_boundaries_by_atom[str(chain_id)] = (np.min(atom_chain_indexes), np.max(atom_chain_indexes))
+            atom_chain_indexes = np.where(atom_chain_ids == chain_id)[0]
+            if len(atom_chain_indexes) > 0:
+                chain_boundaries_by_atom[str(chain_id)] = (
+                    int(np.min(atom_chain_indexes)),
+                    int(np.max(atom_chain_indexes)),
+                )
+
+        raw_pair_iptm = summary_data.get("chain_pair_iptm")
+        iptm_chain_pair = np.array(raw_pair_iptm) if raw_pair_iptm is not None else None
 
         ## Convert pae, atom_plddts and contact_probs to np arrays
         return ModelMetrics(
-            pae = np.array(full_data.get("pae", 100)),
-            ptm = summary_data.get("ptm", 0),
-            iptm = summary_data.get("iptm", 0),
-            iptm_chain_pair = np.array(summary_data.get("chain_pair_iptm")),
+            pae = np.array(full_data["pae"]),
+            ptm = summary_data.get("ptm", None),
+            iptm = summary_data.get("iptm", None),
+            iptm_chain_pair = iptm_chain_pair,
             atom_plddts = np.array(full_data.get("atom_plddts")),
             cb_plddts = np.array(cb_plddt),
             ca_plddts = np.array(ca_plddt)) , ModelData(
@@ -373,9 +405,9 @@ class Model:
                 iptm_chain_pair[i, j] = np.mean(ptm_func_vec(pae_block, d0))
 
         return ModelMetrics(
-                pae = np.array(full_data.get("pae", 100)),
-                ptm = full_data.get("ptm", 0),
-                iptm = full_data.get("iptm", iptm_chain_pair[0,0]),
+                pae = pae_data,
+                ptm = full_data.get("ptm", None),
+                iptm = full_data.get("iptm", None),
                 iptm_chain_pair = iptm_chain_pair,
                 atom_plddts = np.array(mol.beta),
                 # atom_plddts = np.array(full_data.get("atom_plddts")),
@@ -393,6 +425,16 @@ class Model:
         plddt_data = np.load(self._extra_files["plddt"])["plddt"] * 100  # 0–1 → 0–100
 
         chain_by_res = mol.chain[mol.name == "CA"]
+        n_res = len(chain_by_res)
+        if pae_data.shape[0] != n_res:
+            raise ValueError(
+                f"PAE size ({pae_data.shape[0]}) != CA atom count ({n_res})"
+            )
+        if len(plddt_data) != n_res:
+            raise ValueError(
+                f"pLDDT length ({len(plddt_data)}) != CA atom count ({n_res})"
+            )
+
         unique_chains = np.unique(chain_by_res)
 
         chain_boundaries = {}
@@ -404,16 +446,19 @@ class Model:
             chain_boundaries_by_atom[chain_id] = (int(atom_idxs.min()), int(atom_idxs.max()))
 
         n_chains = len(unique_chains)
-        iptm_chain_pair = np.zeros((n_chains, n_chains))
-        pair_iptm = confidence.get("pair_chains_iptm", {})
-        for i in range(n_chains):
-            for j in range(n_chains):
-                iptm_chain_pair[i, j] = pair_iptm.get(str(i), {}).get(str(j), 0.0)
+        pair_iptm = confidence.get("pair_chains_iptm")
+        if pair_iptm is None:
+            iptm_chain_pair = None
+        else:
+            iptm_chain_pair = np.zeros((n_chains, n_chains))
+            for i in range(n_chains):
+                for j in range(n_chains):
+                    iptm_chain_pair[i, j] = pair_iptm.get(str(i), {}).get(str(j), 0.0)
 
         return ModelMetrics(
             pae             = pae_data,
-            ptm             = confidence.get("ptm", 0),
-            iptm            = confidence.get("iptm", 0),
+            ptm             = confidence.get("ptm", None),
+            iptm            = confidence.get("iptm", None),
             iptm_chain_pair = iptm_chain_pair,
             atom_plddts     = np.array(mol.beta),
             ca_plddts       = plddt_data,

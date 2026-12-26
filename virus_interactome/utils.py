@@ -20,13 +20,17 @@ def check_sequence_validity(seq: str) -> bool:
     VALID_AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
     return all(residue in VALID_AMINO_ACIDS for residue in seq)
 
-def parse_msa_metrics(a3m_path: str) -> Dict[str, float]:
+_COLABFOLD_STATE_RE = re.compile(r"_(?:unrelaxed|relaxed)_(?=rank_)")
+_A3M_STRIP_RE = re.compile(r"[a-z.-]")
+
+
+def parse_msa_metrics(a3m_path: Union[str, Path]) -> Dict[str, float]:
     """
     Parses a ColabFold .a3m file to extract MSA depth and mean coverage.
     
     Parameters
     ----------
-    a3m_path : str
+    a3m_path : str or Path
         Path to the .a3m file.
         
     Returns
@@ -34,32 +38,47 @@ def parse_msa_metrics(a3m_path: str) -> Dict[str, float]:
     dict
         Dictionary with 'msa_depth' (int) and 'msa_coverage' (float 0-1).
     """
-    if not os.path.exists(a3m_path):
+    path = Path(a3m_path)
+    if not path.exists():
         return {"msa_depth": 0, "msa_coverage": 0.0}
     
-    sequences = []
-    with open(a3m_path, "r") as f:
-        for line in f:
-            if not line.startswith(">"):
-                sequences.append(line.strip())
+    sequences: List[str] = []
+    current_chunks: List[str] = []
+    seen_header = False
+    with open(path, "r") as f:
+        for raw_line in f:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+            if line.startswith(">"):
+                if seen_header and current_chunks:
+                    sequences.append("".join(current_chunks))
+                    current_chunks = []
+                seen_header = True
+            else:
+                current_chunks.append(line)
+    if current_chunks:
+        sequences.append("".join(current_chunks))
     
     if not sequences:
         return {"msa_depth": 0, "msa_coverage": 0.0}
     
-    query = sequences[0]
-    query_len = len(query.replace("-", ""))
+    query_len = len(_A3M_STRIP_RE.sub("", sequences[0]))
+    if query_len == 0:
+        return {"msa_depth": 0, "msa_coverage": 0.0}
     
     # Depth: number of sequences (excluding query)
     depth = len(sequences) - 1
+    if depth == 0:
+        return {"msa_depth": 0, "msa_coverage": 0.0}
     
-    # Coverage: average fraction of non-gap residues in the alignment relative to query
-    # Simple estimate: mean of (non-gap residues / query_len) for all hits
+    # Coverage: average fraction of aligned non-gap residues (excluding lowercase A3M insertions)
     coverage_sum = 0.0
     for seq in sequences[1:]:
-        non_gaps = len(seq.replace("-", "").replace(".", ""))
+        non_gaps = len(_A3M_STRIP_RE.sub("", seq))
         coverage_sum += min(1.0, non_gaps / query_len)
     
-    mean_coverage = coverage_sum / depth if depth > 0 else 0.0
+    mean_coverage = coverage_sum / depth
     
     return {
         "msa_depth": depth,
@@ -258,19 +277,21 @@ def process_full_data_boltz(mol_file: str,
     chain_boundaries = {}
     chain_boundaries_by_atom = {}
   
-    for chain_id in np.unique(mol.chain):
-        chain_indexes = np.where(np.array(chain_by_res) == chain_id)
-        chain_boundaries[chain_id] = (np.min(chain_indexes), np.max(chain_indexes))
-        atom_chain_indexes = np.where(np.array(mol.chain) == chain_id)
-        chain_boundaries[chain_id] = (np.min(chain_indexes), np.max(chain_indexes))
-        chain_boundaries_by_atom[chain_id] = (np.min(atom_chain_indexes), np.max(atom_chain_indexes))
+    for chain_id in np.unique(chain_by_res):
+        chain_indexes = np.where(np.array(chain_by_res) == chain_id)[0]
+        chain_boundaries[chain_id] = (int(np.min(chain_indexes)), int(np.max(chain_indexes)))
+        atom_chain_indexes = np.where(np.array(mol.chain) == chain_id)[0]
+        chain_boundaries_by_atom[chain_id] = (int(np.min(atom_chain_indexes)), int(np.max(atom_chain_indexes)))
     
-    iptm_by_chain = confidence_data.get("pair_chains_iptm", None)
-    ndim = len(iptm_by_chain)
-    iptm_by_chain_as_list = np.zeros((ndim, ndim))
-    for i in range(len(iptm_by_chain)):
-        for j in range(len(iptm_by_chain)):
-            iptm_by_chain_as_list[i,j] = iptm_by_chain[str(i)].get(str(j), None)
+    iptm_by_chain = confidence_data.get("pair_chains_iptm")
+    if iptm_by_chain is None:
+        iptm_by_chain_as_list = None
+    else:
+        ndim = len(iptm_by_chain)
+        iptm_by_chain_as_list = np.zeros((ndim, ndim))
+        for i in range(ndim):
+            for j in range(ndim):
+                iptm_by_chain_as_list[i, j] = iptm_by_chain[str(i)].get(str(j), None)
 
     return {"pae": pae_data, 
             "atom_plddts": mol.beta,
@@ -318,15 +339,16 @@ def process_full_data_colabfold(mol_file: str,
     stem = base_path.stem  # e.g. NAME_unrelaxed_rank_001_alphafold2_multimer_v3_model_1_seed_000
 
     if scores_json_path is None:
-        scores_stem = stem.replace("_unrelaxed_", "_scores_").replace("_relaxed_", "_scores_")
+        scores_stem = _COLABFOLD_STATE_RE.sub("_scores_", stem, count=1)
         scores_json_path = str(dir_name / f"{scores_stem}.json")
 
     # Path for .a3m file (MSA)
     # Standard: name.a3m (one level up or same folder depending on run strategy)
-    a3m_path = str(dir_name / f"{stem.split('_unrelaxed_')[0]}.a3m")
+    job_base = _COLABFOLD_STATE_RE.split(stem, maxsplit=1)[0]
+    a3m_path = str(dir_name / f"{job_base}.a3m")
     if not os.path.exists(a3m_path):
         # Fallback: check one level up if using individual fastas
-        a3m_path = str(dir_name.parent / f"{stem.split('_unrelaxed_')[0]}.a3m")
+        a3m_path = str(dir_name.parent / f"{job_base}.a3m")
 
     for file_path, description in [
         (mol_file, "molecule PDB/CIF"),
@@ -400,9 +422,9 @@ def process_full_data_colabfold(mol_file: str,
         **msa_metrics,
     }
 
-def process_full_data_af3(mol_file: str,
-                          json_path: str | None = None,
-                          summary_json_path: str | None = None,) -> dict:
+def process_full_data_af3(mol_file: Union[str, Path],
+                          json_path: Union[str, Path, None] = None,
+                          summary_json_path: Union[str, Path, None] = None) -> dict:
     
     """
     Processes AlphaFold3 full data JSON and extracts structural metadata.
@@ -435,14 +457,29 @@ def process_full_data_af3(mol_file: str,
     """
     from moleculekit.molecule import Molecule
 
+    mol_path = Path(mol_file)
     if json_path is None:
-        json_path = mol_file.replace("_model_", "_full_data_").replace(".cif", ".json")
+        if "_model_" in mol_path.stem:
+            prefix, suffix = mol_path.stem.rsplit("_model_", 1)
+            json_path = str(mol_path.parent / f"{prefix}_full_data_{suffix}.json")
+        else:
+            json_path = str(mol_path.parent / f"{mol_path.stem}_full_data.json")
+    else:
+        json_path = str(json_path)
     if summary_json_path is None:
-        summary_json_path = mol_file.replace("_model_", "_summary_confidences_").replace(".cif", ".json")
+        if "_model_" in mol_path.stem:
+            prefix, suffix = mol_path.stem.rsplit("_model_", 1)
+            summary_json_path = str(mol_path.parent / f"{prefix}_summary_confidences_{suffix}.json")
+        else:
+            summary_json_path = str(mol_path.parent / f"{mol_path.stem}_summary_confidences.json")
+    else:
+        summary_json_path = str(summary_json_path)
+
+    mol_file_str = str(mol_path)
 
     # Validate file existence
     for file_path, description in [
-        (mol_file, "molecule CIF/PDB"),
+        (mol_file_str, "molecule CIF/PDB"),
         (json_path, "full data JSON"),
         (summary_json_path, "confidence JSON"),
     ]:
@@ -453,7 +490,7 @@ def process_full_data_af3(mol_file: str,
     token_chain_ids = np.array(full_data.get("token_chain_ids"))
     atom_chain_ids = np.array(full_data.get("atom_chain_ids"))
     
-    mol = Molecule(mol_file)
+    mol = Molecule(mol_file_str)
     chain_by_res = mol.chain[mol.name == "CA"]
     ca_mask = mol.name == "CA"
     cb_mask = np.logical_or(mol.name == "CB", np.logical_and(mol.resname == "GLY",  mol.name == "CA"))
@@ -462,18 +499,23 @@ def process_full_data_af3(mol_file: str,
     
     chain_boundaries = {}
     chain_boundaries_by_atom = {}
-    for chain_id in np.unique(token_chain_ids):
-        chain_indexes = np.where(np.array(chain_by_res) == chain_id)
+    for chain_id in np.unique(chain_by_res):
+        chain_indexes = np.where(np.array(chain_by_res) == chain_id)[0]
         chain_boundaries[str(chain_id)] = (int(np.min(chain_indexes)), int(np.max(chain_indexes)))
         
-        atom_chain_indexes = np.where(atom_chain_ids == chain_id)
-        chain_boundaries_by_atom[str(chain_id)] = (np.min(atom_chain_indexes), np.max(atom_chain_indexes))
+        atom_chain_indexes = np.where(atom_chain_ids == chain_id)[0]
+        if len(atom_chain_indexes) > 0:
+            chain_boundaries_by_atom[str(chain_id)] = (
+                int(np.min(atom_chain_indexes)),
+                int(np.max(atom_chain_indexes)),
+            )
 
     ## Convert pae, atom_plddts and contact_probs to np arrays
     full_data["pae"] = np.array(full_data["pae"])
-    full_data["ptm"] = summary_data["ptm"]
-    full_data["iptm"] = summary_data["iptm"]
-    full_data["iptm_chain_pair"] = np.array(summary_data["chain_pair_iptm"])
+    full_data["ptm"] = summary_data.get("ptm", None)
+    full_data["iptm"] = summary_data.get("iptm", None)
+    raw_pair_iptm = summary_data.get("chain_pair_iptm")
+    full_data["iptm_chain_pair"] = np.array(raw_pair_iptm) if raw_pair_iptm is not None else None
     full_data["atom_plddts"] = np.array(full_data["atom_plddts"])
     full_data["cb_plddts"] = np.array(cb_plddt)
     full_data["ca_plddts"] = np.array(ca_plddt)
@@ -679,9 +721,17 @@ def reorganize_colabfold_outputs(output_dir: Union[str, Path], dry_run: bool = F
     if not out_path.is_dir():
         raise ValueError(f"Not a directory: {out_path}")
 
-    # Match job IDs: {anything}__{anything} followed immediately by _ or .
-    # Bare directory names like "ORF52__3" (no trailing _ or .) are naturally excluded.
-    id_pattern = re.compile(r"^(.+?__.+?)(?=[_.])")
+    # Match job IDs: {protA}__{protB} anchored before known ColabFold output suffixes.
+    # Bare directory names like "ORF52__3" or "protA__P12345.1" are naturally excluded.
+    id_pattern = re.compile(
+        r"^(.+?__.+?)(?="
+        r"_(?:unrelaxed|relaxed|scores)_rank_"
+        r"|_predicted_aligned_error"
+        r"|_(?:coverage|pae|plddt)\.png$"
+        r"|_env$"
+        r"|\.(?:a3m|json|png|pdb|cif|bibtex|txt|csv)$"
+        r")"
+    )
 
     # Single pass: group top-level items by job ID
     job_map: Dict[str, List[Path]] = {}
