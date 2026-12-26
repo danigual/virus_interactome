@@ -1,9 +1,26 @@
+import functools
+import os
+import pickle
+from types import SimpleNamespace
 import pytest
 import numpy as np
 import pandas as pd
 from pathlib import Path
 from unittest.mock import patch, MagicMock
-from virus_interactome.interactome_processor import InteractomeProcessor
+from virus_interactome.interactome_processor import InteractomeMode, InteractomeProcessor
+
+
+class _AttrProxy:
+    """Lightweight read-only attribute proxy that overrides selected attributes
+    without requiring underlying properties to have setters."""
+    def __init__(self, inner, **overrides):
+        self._inner = inner
+        self._overrides = overrides
+
+    def __getattr__(self, name):
+        if name in self._overrides:
+            return self._overrides[name]
+        return getattr(self._inner, name)
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +275,152 @@ class TestProcessPpi:
 
     def test_prefix_stripping(self, af3_model_in_ppi_dir, af3_proc):
         summary, _ = af3_proc._process_ppi(str(af3_model_in_ppi_dir), prefix="Prot")
-        assert summary["PPI"] == "A__B"
+        assert summary["PPI"] == "A__ProtB"
+        assert summary["ORF_A"] == "A"
+        assert summary["ORF_B"] == "ProtB"
+
+    def test_plot_dir_writes_to_subdir_leaving_input_untouched(self, af3_model_in_ppi_dir, af3_proc, tmp_path):
+        """_process_ppi with plot_dir and save_plots=True writes PNGs under plot_dir/<parent.name>
+        and leaves the input directory untouched."""
+        parent = af3_model_in_ppi_dir.parent
+        initial_files = {p.name for p in parent.iterdir()}
+        out_plots = tmp_path / "out_plots"
+
+        af3_proc._process_ppi(str(af3_model_in_ppi_dir), plot_dir=out_plots, save_plots=True)
+
+        assert {p.name for p in parent.iterdir()} == initial_files
+        subdir = out_plots / parent.name
+        stem = af3_model_in_ppi_dir.stem
+        assert (subdir / f"{stem}_plddt.png").exists()
+        assert (subdir / f"{stem}_pae.png").exists()
+        assert (subdir / f"{stem}_cluster.png").exists()
+
+    def test_save_plots_false_writes_no_pngs(self, af3_model_in_ppi_dir, af3_proc, tmp_path):
+        """_process_ppi with save_plots=False writes zero PNGs anywhere."""
+        parent = af3_model_in_ppi_dir.parent
+        out_plots = tmp_path / "unused_plots"
+
+        af3_proc._process_ppi(str(af3_model_in_ppi_dir), plot_dir=out_plots, save_plots=False)
+
+        assert list(parent.glob("*.png")) == []
+        assert not out_plots.exists() or list(out_plots.rglob("*.png")) == []
+
+    def test_none_iptm_and_chain_pair_handled_safely(self, af3_model_in_ppi_dir, af3_proc, tmp_path):
+        """m.iptm_chain_pair is None and m.iptm/m.ptm are None must not raise TypeError,
+        and PAE plot title must format None as 'N/A' rather than 'None'."""
+        from virus_interactome.model import Model as RealModel
+        from virus_interactome.plotting import plot_paes as real_plot_paes
+
+        def _wrapped_model(*args, **kwargs):
+            real = RealModel(*args, **kwargs)
+            metrics_proxy = _AttrProxy(
+                real.metrics,
+                iptm_chain_pair=None,
+                iptm=None,
+                ptm=None,
+            )
+            return _AttrProxy(real, metrics=metrics_proxy)
+
+        plot_dir = tmp_path / "plots"
+        with patch("virus_interactome.interactome_processor.Model", side_effect=_wrapped_model), \
+             patch("virus_interactome.interactome_processor.plot_paes", wraps=real_plot_paes) as mock_plot_paes:
+            summary, clusters = af3_proc._process_ppi(
+                str(af3_model_in_ppi_dir), plot_dir=plot_dir, save_plots=True
+            )
+
+        assert np.isnan(summary["pTM_chain_A"])
+        assert np.isnan(summary["pTM_chain_B"])
+        assert summary["ipTM"] is None
+        assert summary["pTM"] is None
+        assert isinstance(clusters, pd.DataFrame)
+        stem = af3_model_in_ppi_dir.stem
+        assert (plot_dir / af3_model_in_ppi_dir.parent.name / f"{stem}_pae.png").exists()
+        mock_plot_paes.assert_called_once()
+        title_arg = mock_plot_paes.call_args.kwargs.get(
+            "title", mock_plot_paes.call_args.args[3]
+        )
+        assert "N/A" in title_arg
+        assert "None" not in title_arg
+
+    def test_colabfold_model_num_uses_rank_not_filename_regex(self, af3_model_in_ppi_dir, tmp_path):
+        """ColabFold filename with rank_002, model_5, seed_000 must report Model_num == 2 via model.model_num."""
+        from virus_interactome.model import Engine, Model as RealModel
+
+        cf_dir = tmp_path / "ProtA__ProtB_cf"
+        cf_dir.mkdir()
+        cf_cif = cf_dir / "ProtA__ProtB_unrelaxed_rank_002_alphafold2_multimer_v3_model_5_seed_000.cif"
+        shutil.copy(af3_model_in_ppi_dir, cf_cif)
+
+        real_af3 = RealModel(af3_model_in_ppi_dir, engine=Engine.AF3)
+        proxy = _AttrProxy(real_af3, model_num=2)
+
+        proc = InteractomeProcessor([str(cf_cif)], engine="colabfold")
+        with patch("virus_interactome.interactome_processor.Model", return_value=proxy):
+            summary, _ = proc._process_ppi(str(cf_cif), save_plots=False)
+
+        assert summary["Model_num"] == 2
+
+    def test_model_num_none_stored_cleanly(self, af3_model_in_ppi_dir, tmp_path):
+        """When model.model_num is None (and filename has no model_<n>), Model_num is stored as None without crashing."""
+        from virus_interactome.model import Engine, Model as RealModel
+
+        unnumbered_dir = tmp_path / "ProtA__ProtB_unnumbered"
+        unnumbered_dir.mkdir()
+        unnumbered_cif = unnumbered_dir / "prediction_unnumbered.cif"
+        shutil.copy(af3_model_in_ppi_dir, unnumbered_cif)
+
+        real_af3 = RealModel(af3_model_in_ppi_dir, engine=Engine.AF3)
+        proxy = _AttrProxy(real_af3, model_num=None)
+
+        proc = InteractomeProcessor([str(unnumbered_cif)], engine="af3")
+        with patch("virus_interactome.interactome_processor.Model", return_value=proxy):
+            summary, clusters = proc._process_ppi(str(unnumbered_cif), save_plots=False)
+
+        assert summary["Model_num"] is None
+        assert isinstance(clusters, pd.DataFrame)
+
+    def test_token_chain_ids_as_plain_list(self, af3_model_in_ppi_dir, af3_proc):
+        """_process_ppi must work cleanly when md.token_chain_ids is a plain Python list (not np.ndarray)."""
+        from virus_interactome.model import Model as RealModel
+
+        def _wrapped_model(*args, **kwargs):
+            real = RealModel(*args, **kwargs)
+            md_proxy = _AttrProxy(
+                real.model_data,
+                token_chain_ids=list(real.model_data.token_chain_ids),
+            )
+            return _AttrProxy(real, model_data=md_proxy)
+
+        with patch("virus_interactome.interactome_processor.Model", side_effect=_wrapped_model):
+            summary, clusters = af3_proc._process_ppi(str(af3_model_in_ppi_dir), save_plots=False)
+
+        assert summary["PPI"] == "ProtA__ProtB"
+        assert summary["Model_num"] == 0
+        assert not clusters.empty
+
+    @pytest.mark.parametrize("mode", [InteractomeMode.MONOMER, "single", InteractomeMode.HOMOMERS, "homomers"])
+    def test_monomer_and_homomers_early_return(self, af3_model_in_ppi_dir, mode, tmp_path):
+        """InteractomeMode.MONOMER ('single') and HOMOMERS return early summary dict + empty cluster DataFrame."""
+        proc = InteractomeProcessor([str(af3_model_in_ppi_dir)], engine="af3", mode=mode)
+        plot_dir = tmp_path / "plots"
+        summary, clusters = proc._process_ppi(
+            str(af3_model_in_ppi_dir), plot_dir=plot_dir, save_plots=False
+        )
+        assert isinstance(summary, dict)
+        expected_keys = {
+            "PPI", "ORF", "Num_copies", "Model_num",
+            "mean_plddt", "mean_pae", "ipTM", "pTM", "Path",
+        }
+        assert expected_keys.issubset(summary.keys())
+        assert summary["PPI"] == "ProtA__ProtB"
+        assert summary["ORF"] == "ProtA"
+        assert summary["Num_copies"] == "ProtB"
+        assert summary["Model_num"] == 0
+        assert np.isfinite(summary["mean_plddt"])
+        assert np.isfinite(summary["mean_pae"])
+        assert isinstance(clusters, pd.DataFrame)
+        assert clusters.empty
+        assert not plot_dir.exists() or list(plot_dir.rglob("*.png")) == []
 
 
 # ---------------------------------------------------------------------------
@@ -353,6 +515,81 @@ class TestProcessModels:
                 proc.process_models(str(out_dir))
         assert call_count["n"] == 0
 
+    def test_read_only_input_dir_writes_plots_to_output(self, af3_model_in_ppi_dir, tmp_path):
+        """process_models must never write into input dir; PNGs go under output_path/plots/<dir_name>/."""
+        in_dir = af3_model_in_ppi_dir.parent
+        initial_files = {p.name for p in in_dir.iterdir()}
+        out_dir = tmp_path / "output_ro"
+        proc = InteractomeProcessor([str(af3_model_in_ppi_dir)], engine="af3")
+
+        os.chmod(in_dir, 0o555)
+        try:
+            if os.access(in_dir, os.W_OK):
+                pytest.skip("Directory remains writable after chmod 0o555 (e.g. running as root)")
+            with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool):
+                proc.process_models(str(out_dir))
+
+            assert {p.name for p in in_dir.iterdir()} == initial_files
+            plot_subdir = out_dir / "plots" / in_dir.name
+            stem = af3_model_in_ppi_dir.stem
+            assert (plot_subdir / f"{stem}_plddt.png").exists()
+            assert (plot_subdir / f"{stem}_pae.png").exists()
+            assert (plot_subdir / f"{stem}_cluster.png").exists()
+            assert (out_dir / "interactome_data.csv").exists()
+            assert (out_dir / "clusters_data.csv").exists()
+        finally:
+            os.chmod(in_dir, 0o755)
+
+    def test_save_plots_false_creates_zero_pngs(self, af3_model_in_ppi_dir, tmp_path):
+        """save_plots=False must produce zero PNGs in both input and output directories."""
+        in_dir = af3_model_in_ppi_dir.parent
+        out_dir = tmp_path / "output_no_plots"
+        proc = InteractomeProcessor([str(af3_model_in_ppi_dir)], engine="af3")
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool):
+            proc.process_models(str(out_dir), save_plots=False)
+
+        assert list(out_dir.rglob("*.png")) == []
+        assert list(in_dir.glob("*.png")) == []
+        assert (out_dir / "interactome_data.csv").exists()
+
+    def test_csv_rounded_to_4_decimals(self, tmp_path):
+        """interactome_data.csv and clusters_data.csv must preserve 4 decimal places (not truncate to 2)."""
+        fake_cif = tmp_path / "ProtA__ProtB" / "model_0.cif"
+        fake_cif.parent.mkdir(parents=True)
+        fake_cif.write_text("")
+        out_dir = tmp_path / "output_round4"
+
+        fake_summary = {
+            "PPI": "ProtA__ProtB",
+            "ORF_A": "ProtA",
+            "ORF_B": "ProtB",
+            "Folder": str(fake_cif.parent),
+            "Path": str(fake_cif),
+            "Model_num": 0,
+            "ipTM": 0.22344,
+            "pTM": 0.56789,
+            "Best_iLIS": 0.12341,
+        }
+        fake_clusters = pd.DataFrame([{
+            "PPI": "ProtA__ProtB",
+            "model_num": 0,
+            "path": str(fake_cif),
+            "cluster_id": 0,
+            "cluster_ratio": 1.23456,
+        }])
+
+        proc = InteractomeProcessor([str(fake_cif)], engine="af3")
+        with patch.object(InteractomeProcessor, "_process_ppi", return_value=(fake_summary, fake_clusters)), \
+             patch("concurrent.futures.ProcessPoolExecutor", _SyncPool):
+            proc.process_models(str(out_dir))
+
+        df = pd.read_csv(out_dir / "interactome_data.csv")
+        cdf = pd.read_csv(out_dir / "clusters_data.csv")
+        assert df.iloc[0]["ipTM"] == pytest.approx(0.2234)
+        assert df.iloc[0]["pTM"] == pytest.approx(0.5679)
+        assert df.iloc[0]["Best_iLIS"] == pytest.approx(0.1234)
+        assert cdf.iloc[0]["cluster_ratio"] == pytest.approx(1.2346)
+
 
 # ---------------------------------------------------------------------------
 # _extract_monomer_plddt — static method
@@ -362,9 +599,8 @@ class TestExtractMonomerpLDDT:
     """Tests for InteractomeProcessor._extract_monomer_plddt."""
 
     def _mock_model(self, plddts: np.ndarray):
-        mock = MagicMock()
-        mock._metrics.ca_plddts = plddts
-        return mock
+        """Expose only public .metrics.ca_plddts (never private ._metrics)."""
+        return SimpleNamespace(metrics=SimpleNamespace(ca_plddts=plddts))
 
     def test_returns_correct_keys(self, tmp_path):
         cif = tmp_path / "mono_model_0.cif"
@@ -390,12 +626,32 @@ class TestExtractMonomerpLDDT:
             result = InteractomeProcessor._extract_monomer_plddt(cif, "boltz")
         assert result["n_residues"] == 20
 
-    def test_boltz2_alias(self, tmp_path):
+    @pytest.mark.parametrize("engine_arg", ["boltz2", "BOLTZ2", "Boltz2"])
+    def test_boltz2_alias(self, tmp_path, engine_arg):
+        from virus_interactome.model import Engine
         cif = tmp_path / "mono_model_0.cif"
         cif.write_text("")
-        with patch("virus_interactome.interactome_processor.Model", return_value=self._mock_model(np.full(15, 85.0))):
-            result = InteractomeProcessor._extract_monomer_plddt(cif, "boltz2")
+        with patch("virus_interactome.interactome_processor.Model", return_value=self._mock_model(np.full(15, 85.0))) as mock_cls:
+            result = InteractomeProcessor._extract_monomer_plddt(cif, engine_arg)
         assert result["n_residues"] == 15
+        assert result["plddt_mean"] == pytest.approx(85.0)
+        mock_cls.assert_called_once()
+        args, kwargs = mock_cls.call_args
+        passed_engine = kwargs.get("engine") if "engine" in kwargs else (args[1] if len(args) >= 2 else None)
+        assert passed_engine is Engine.BOLTZ
+
+    def test_engine_enum_input_passed_directly(self, tmp_path):
+        from virus_interactome.model import Engine
+        cif = tmp_path / "mono_model_0.cif"
+        cif.write_text("")
+        with patch("virus_interactome.interactome_processor.Model", return_value=self._mock_model(np.full(12, 77.5))) as mock_cls:
+            result = InteractomeProcessor._extract_monomer_plddt(cif, Engine.BOLTZ)
+        assert result["n_residues"] == 12
+        assert result["plddt_mean"] == pytest.approx(77.5)
+        mock_cls.assert_called_once()
+        args, kwargs = mock_cls.call_args
+        passed_engine = kwargs.get("engine") if "engine" in kwargs else (args[1] if len(args) >= 2 else None)
+        assert passed_engine is Engine.BOLTZ
 
     def test_colabfold_engine(self, tmp_path):
         cif = tmp_path / "mono_model_0.cif"
@@ -413,11 +669,26 @@ class TestExtractMonomerpLDDT:
         assert np.isnan(result["plddt_median"])
         assert np.isnan(result["n_residues"])
 
-    def test_unsupported_engine_returns_nan(self, tmp_path):
+    def test_corrupt_and_missing_cif_return_nan_without_mock(self, tmp_path):
+        """Real corrupt or non-existent CIF files must be caught and return NaNs (only invalid engine raises)."""
+        missing_cif = tmp_path / "does_not_exist_model_0.cif"
+        res_missing = InteractomeProcessor._extract_monomer_plddt(missing_cif, "af3")
+        assert np.isnan(res_missing["plddt_mean"])
+        assert np.isnan(res_missing["plddt_median"])
+        assert np.isnan(res_missing["n_residues"])
+
+        corrupt_cif = tmp_path / "corrupt_model_0.cif"
+        corrupt_cif.write_text("NOT A VALID MMCIF FILE\x00\xff")
+        res_corrupt = InteractomeProcessor._extract_monomer_plddt(corrupt_cif, "af3")
+        assert np.isnan(res_corrupt["plddt_mean"])
+        assert np.isnan(res_corrupt["plddt_median"])
+        assert np.isnan(res_corrupt["n_residues"])
+
+    def test_unsupported_engine_raises(self, tmp_path):
         cif = tmp_path / "mono_model_0.cif"
         cif.write_text("")
-        result = InteractomeProcessor._extract_monomer_plddt(cif, "rosettafold")
-        assert np.isnan(result["plddt_mean"])
+        with pytest.raises(ValueError):
+            InteractomeProcessor._extract_monomer_plddt(cif, "rosettafold")
 
 
 # ---------------------------------------------------------------------------
@@ -495,6 +766,58 @@ class TestProcessMonomers:
         with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool):
             df = proc.process_monomers(str(out_dir))
         assert df.empty
+
+    def test_monomer_csv_rounded_to_4_decimals(self, tmp_path):
+        cif_paths, _ = self._make_cif_dir(tmp_path / "models", ["ProtA__ProtB"])
+        proc = InteractomeProcessor([str(p) for p in cif_paths], engine="af3")
+        out_dir = tmp_path / "out"
+        precise = {"plddt_mean": 81.23456, "plddt_median": 79.87654, "n_residues": 42}
+        with patch.object(InteractomeProcessor, "_extract_monomer_plddt", staticmethod(lambda *a, **k: precise)), \
+             patch("concurrent.futures.ProcessPoolExecutor", _SyncPool):
+            proc.process_monomers(str(out_dir), prefix="Prot")
+        csv_df = pd.read_csv(out_dir / "monomer_data.csv")
+        assert csv_df.iloc[0]["protein_id"] == "A__ProtB"
+        assert csv_df.iloc[0]["plddt_mean"] == pytest.approx(81.2346)
+        assert csv_df.iloc[0]["plddt_median"] == pytest.approx(79.8765)
+
+    @pytest.mark.slow
+    def test_real_process_pool_executor_end_to_end(self, tmp_path, data_dir):
+        """Real ProcessPoolExecutor(max_workers=2) (no _SyncPool) on copied AF3 files."""
+        from virus_interactome.model import Engine
+
+        # Verify _monomer_worker partial is genuinely picklable
+        worker = functools.partial(InteractomeProcessor._monomer_worker, engine=Engine.AF3, prefix="Prot")
+        assert pickle.loads(pickle.dumps(worker)) is not None
+
+        src = data_dir / "af3_dummy_example"
+        af3_files = [
+            "fold_adv5_pvi_protease_model_0.cif",
+            "fold_adv5_pvi_protease_full_data_0.json",
+            "fold_adv5_pvi_protease_summary_confidences_0.json",
+        ]
+        cifs = []
+        for folder_name in ("ProtA__ProtB", "ProtC"):
+            d = tmp_path / "models" / folder_name
+            d.mkdir(parents=True)
+            for fname in af3_files:
+                shutil.copy2(src / fname, d / fname)
+            cifs.append(str(d / af3_files[0]))
+
+        raw_stats = InteractomeProcessor._extract_monomer_plddt(Path(cifs[0]), Engine.AF3)
+
+        out_dir = tmp_path / "out_mp"
+        proc = InteractomeProcessor(cifs, engine="af3")
+        df = proc.process_monomers(str(out_dir), prefix="Prot", max_workers=2)
+
+        csv_path = out_dir / "monomer_data.csv"
+        assert csv_path.exists()
+        csv_df = pd.read_csv(csv_path)
+        assert len(csv_df) == 2
+        assert len(df) == 2
+        assert set(csv_df["protein_id"]) == {"A__ProtB", "C"}
+        assert (csv_df["n_residues"] == raw_stats["n_residues"]).all()
+        assert np.allclose(csv_df["plddt_mean"].values, round(raw_stats["plddt_mean"], 4), atol=1e-6)
+        assert np.allclose(csv_df["plddt_median"].values, round(raw_stats["plddt_median"], 4), atol=1e-6)
 
 
 # ── InteractomeProcessor._size_correct_iptm ───────────────────────────────────
@@ -707,6 +1030,194 @@ class TestProcessPoolModel:
         assert ab["ORF_A"] == "prot_A"
         assert ab["ORF_B"] == "prot_B"
 
+    def test_canonical_pair_ordering_and_pair_scoped_means(self, tmp_path):
+        """3-chain pool (A=prot_Z, B=prot_A, C=prot_M): canonicalizes (A,B) -> prot_A__prot_Z,
+        aligns all oriented metrics to (chain B, chain A), and excludes chain C from pair means."""
+        from virus_interactome.model import Engine
+
+        chain_to_protein = {"A": "prot_Z", "B": "prot_A", "C": "prot_M"}
+        # Lengths: A=3, B=2, C=4 (total 9); non-uniform pLDDTs so mean != median on A
+        chain_ids = np.array(["A"] * 3 + ["B"] * 2 + ["C"] * 4)
+        plddts = np.array([30.0, 42.0, 48.0, 75.0, 85.0, 99.0, 99.0, 99.0, 99.0])
+
+        # PAE: extreme 30.0 everywhere involving chain C; low known values on A & B
+        pae = np.full((9, 9), 30.0)
+        pae[0:3, 0:3] = 2.0  # A-A (9 entries)
+        pae[3:5, 3:5] = 4.0  # B-B (4 entries)
+        pae[0:3, 3:5] = 6.0  # A-B (6 entries)
+        pae[3:5, 0:3] = 8.0  # B-A (6 entries)
+
+        # Asymmetric iptm_chain_pair indexed by sorted chains A=0, B=1, C=2
+        asym_iptm = np.array([
+            [0.91, 0.22, 0.33],
+            [0.77, 0.82, 0.44],
+            [0.55, 0.66, 0.95],
+        ])
+
+        mock_metrics = MagicMock()
+        mock_metrics.pae = pae
+        mock_metrics.cb_plddts = plddts
+        mock_metrics.iptm_chain_pair = asym_iptm
+        mock_data = MagicMock()
+        mock_data.token_chain_ids = chain_ids
+        mock_model = MagicMock()
+        mock_model.metrics = mock_metrics
+        mock_model.model_data = mock_data
+
+        # Directional metric DataFrames with distinct values for (B, A) vs (A, B)
+        from itertools import permutations
+        ipsae_rows, lis_rows, pdock_rows = [], [], []
+        for c1, c2 in permutations(["A", "B", "C"], 2):
+            val = 0.81 if (c1, c2) == ("B", "A") else (0.31 if (c1, c2) == ("A", "B") else 0.50)
+            ipsae_rows.append({
+                "chain1": c1, "chain2": c2,
+                "ipSAE": val, "ipSAE_d0chn": val - 0.1, "ipSAE_d0dom": val + 0.05,
+            })
+            lis_rows.append({
+                "chain1": c1, "chain2": c2,
+                "LIS": val, "LIA": 10.0 * val, "cLIS": val * 0.5, "cLIA": 5.0 * val,
+                "iLIS": val * 0.8, "iLIA": 8.0 * val, "LIR": f"{c1}_{c2}", "cLIR": f"c_{c1}_{c2}",
+            })
+            pdock_rows.append({"chain1": c1, "chain2": c2, "pDockQ2": val * 0.5})
+
+        fake_cif = tmp_path / "pool_asym_rank_001.cif"
+        with patch("virus_interactome.interactome_processor.Model", return_value=mock_model), \
+             patch("virus_interactome.interactome_processor.calculate_ipsae", return_value=pd.DataFrame(ipsae_rows)), \
+             patch("virus_interactome.interactome_processor.calculate_LIS_family", return_value=pd.DataFrame(lis_rows)), \
+             patch("virus_interactome.interactome_processor.calculate_pdockq2", return_value=pd.DataFrame(pdock_rows)):
+            results = InteractomeProcessor._process_pool_model(fake_cif, chain_to_protein, Engine.COLABFOLD)
+
+        ppis = {r["PPI"] for r in results}
+        assert ppis == {"prot_A__prot_Z", "prot_A__prot_M", "prot_M__prot_Z"}
+
+        az = next(r for r in results if r["PPI"] == "prot_A__prot_Z")
+        assert az["ORF_A"] == "prot_A"
+        assert az["ORF_B"] == "prot_Z"
+        # Oriented to canonical (chain B = prot_A, chain A = prot_Z)
+        assert az["pLDDT_mean_A"] == pytest.approx(80.0)
+        assert az["pLDDT_mean_B"] == pytest.approx(40.0)
+        assert az["pLDDT_median_A"] == pytest.approx(80.0)
+        assert az["pLDDT_median_B"] == pytest.approx(42.0)
+        assert az["pae_mean_A"] == pytest.approx(4.0)  # chain B self-PAE
+        assert az["pae_mean_B"] == pytest.approx(2.0)  # chain A self-PAE
+        assert az["ipTM"] == pytest.approx(asym_iptm[1, 0])  # [idx_B, idx_A] == 0.77
+        assert az["size_corrected_ipTM"] == pytest.approx(
+            InteractomeProcessor._size_correct_iptm(float(asym_iptm[1, 0]), 2, 3)
+        )
+        assert az["pTM_chain_A"] == pytest.approx(asym_iptm[1, 1])  # 0.82
+        assert az["pTM_chain_B"] == pytest.approx(asym_iptm[0, 0])  # 0.91
+        assert az["ipSAE_AB"] == pytest.approx(0.81)
+        assert az["ipSAE_BA"] == pytest.approx(0.31)
+        assert az["ipSAE_d0chn_AB"] == pytest.approx(0.71)
+        assert az["ipSAE_d0chn_BA"] == pytest.approx(0.21)
+        assert az["ipSAE_d0dom_AB"] == pytest.approx(0.86)
+        assert az["ipSAE_d0dom_BA"] == pytest.approx(0.36)
+        assert az["LIS_AB"] == pytest.approx(0.81)
+        assert az["LIS_BA"] == pytest.approx(0.31)
+        assert az["LIA_AB"] == pytest.approx(8.1)
+        assert az["LIA_BA"] == pytest.approx(3.1)
+        assert az["cLIS_AB"] == pytest.approx(0.405)
+        assert az["cLIS_BA"] == pytest.approx(0.155)
+        assert az["cLIA_AB"] == pytest.approx(4.05)
+        assert az["cLIA_BA"] == pytest.approx(1.55)
+        assert az["iLIS_AB"] == pytest.approx(0.648)
+        assert az["iLIS_BA"] == pytest.approx(0.248)
+        assert az["iLIA_AB"] == pytest.approx(6.48)
+        assert az["iLIA_BA"] == pytest.approx(2.48)
+        assert az["LIR_AB"] == "B_A"
+        assert az["cLIR_AB"] == "c_B_A"
+        assert az["pDockQ2_AB"] == pytest.approx(0.405)
+        assert az["pDockQ2_BA"] == pytest.approx(0.155)
+        # Pair-scoped means (unaffected by chain C's pLDDT=99 and PAE=30)
+        expected_pair_plddt = (30.0 + 42.0 + 48.0 + 75.0 + 85.0) / 5.0  # 56.0
+        expected_pair_pae = (9 * 2.0 + 4 * 4.0 + 6 * 6.0 + 6 * 8.0) / 25.0  # 4.72
+        assert az["pLDDT_mean"] == pytest.approx(expected_pair_plddt)
+        assert az["pae_mean"] == pytest.approx(expected_pair_pae)
+
+    def test_homodimer_in_pool_keeps_original_chain_order(self, tmp_path):
+        """When protein_a == protein_b in a pool, original chain order (A, B) is preserved without error."""
+        from itertools import permutations
+        from virus_interactome.model import Engine
+
+        chain_to_protein = {"A": "prot_X", "B": "prot_X"}
+        chain_ids = np.array(["A", "A", "B", "B"])
+        plddts = np.array([85.0, 85.0, 65.0, 65.0])
+        pae = np.array([
+            [1.0, 1.0, 5.0, 5.0],
+            [1.0, 1.0, 5.0, 5.0],
+            [7.0, 7.0, 3.0, 3.0],
+            [7.0, 7.0, 3.0, 3.0],
+        ])
+        asym_iptm = np.array([[0.90, 0.72], [0.41, 0.80]])
+
+        mock_metrics = MagicMock()
+        mock_metrics.pae = pae
+        mock_metrics.cb_plddts = plddts
+        mock_metrics.iptm_chain_pair = asym_iptm
+        mock_data = MagicMock()
+        mock_data.token_chain_ids = chain_ids
+        mock_model = MagicMock()
+        mock_model.metrics = mock_metrics
+        mock_model.model_data = mock_data
+
+        ipsae_rows, lis_rows, pdock_rows = [], [], []
+        for c1, c2 in permutations(["A", "B"], 2):
+            val = 0.75 if (c1, c2) == ("A", "B") else 0.25
+            ipsae_rows.append({
+                "chain1": c1, "chain2": c2,
+                "ipSAE": val, "ipSAE_d0chn": val - 0.05, "ipSAE_d0dom": val + 0.05,
+            })
+            lis_rows.append({
+                "chain1": c1, "chain2": c2,
+                "LIS": val, "LIA": 10.0 * val, "cLIS": val * 0.5, "cLIA": 5.0 * val,
+                "iLIS": val * 0.8, "iLIA": 8.0 * val, "LIR": f"{c1}_{c2}", "cLIR": f"c_{c1}_{c2}",
+            })
+            pdock_rows.append({"chain1": c1, "chain2": c2, "pDockQ2": val * 0.5})
+
+        fake_cif = tmp_path / "pool_hom_rank_001.cif"
+        with patch("virus_interactome.interactome_processor.Model", return_value=mock_model), \
+             patch("virus_interactome.interactome_processor.calculate_ipsae", return_value=pd.DataFrame(ipsae_rows)), \
+             patch("virus_interactome.interactome_processor.calculate_LIS_family", return_value=pd.DataFrame(lis_rows)), \
+             patch("virus_interactome.interactome_processor.calculate_pdockq2", return_value=pd.DataFrame(pdock_rows)):
+            results = InteractomeProcessor._process_pool_model(fake_cif, chain_to_protein, Engine.COLABFOLD)
+
+        assert len(results) == 1
+        r = results[0]
+        assert r["PPI"] == "prot_X__prot_X"
+        assert r["ORF_A"] == "prot_X"
+        assert r["ORF_B"] == "prot_X"
+        assert r["pLDDT_mean_A"] == pytest.approx(85.0)
+        assert r["pLDDT_mean_B"] == pytest.approx(65.0)
+        assert r["ipTM"] == pytest.approx(0.72)  # [idx_A, idx_B], not swapped
+        assert r["LIR_AB"] == "A_B"
+        assert r["cLIR_AB"] == "c_A_B"
+        assert r["ipSAE_AB"] == pytest.approx(0.75)
+        assert r["ipSAE_BA"] == pytest.approx(0.25)
+        assert r["ipSAE_d0chn_AB"] == pytest.approx(0.70)
+        assert r["ipSAE_d0chn_BA"] == pytest.approx(0.20)
+        assert r["ipSAE_d0dom_AB"] == pytest.approx(0.80)
+        assert r["ipSAE_d0dom_BA"] == pytest.approx(0.30)
+
+    def test_none_iptm_chain_pair_sets_nan(self, tmp_path):
+        """When m.iptm_chain_pair is None, ipTM, size_corrected_ipTM, pTM_chain_A/B are NaN."""
+        from virus_interactome.model import Engine
+
+        mock_model = _make_mock_model()
+        mock_model.metrics.iptm_chain_pair = None
+        fake_cif = tmp_path / "pool_none_rank_001.cif"
+        with patch("virus_interactome.interactome_processor.Model", return_value=mock_model), \
+             patch("virus_interactome.interactome_processor.calculate_ipsae", return_value=_make_ipsae_df()), \
+             patch("virus_interactome.interactome_processor.calculate_LIS_family", return_value=_make_lis_df()), \
+             patch("virus_interactome.interactome_processor.calculate_pdockq2", return_value=_make_pdockq2_df()):
+            results = InteractomeProcessor._process_pool_model(fake_cif, _CHAIN_TO_PROTEIN, Engine.COLABFOLD)
+
+        assert len(results) == 3
+        for r in results:
+            assert np.isnan(r["ipTM"])
+            assert np.isnan(r["size_corrected_ipTM"])
+            assert np.isnan(r["pTM_chain_A"])
+            assert np.isnan(r["pTM_chain_B"])
+
 
 # ---------------------------------------------------------------------------
 # process_pooled
@@ -860,3 +1371,56 @@ class TestProcessPooled:
                 )
         assert len(df) == 3
         assert any("no cif" in r.message.lower() for r in caplog.records)
+
+    def test_reversed_pair_order_across_pools_aggregates_to_single_row(self, tmp_path):
+        """Pool 1 has prot_A,prot_B and Pool 2 has prot_B,prot_A -> 1 aggregated row with n_pools == 2."""
+        import csv
+
+        manifest_rows = [
+            {"pool_id": "pool_0000", "proteins": "prot_A,prot_B", "n_proteins": 2, "total_aa": 50, "n_pairs": 1},
+            {"pool_id": "pool_0001", "proteins": "prot_B,prot_A", "n_proteins": 2, "total_aa": 50, "n_pairs": 1},
+        ]
+        manifest_path = tmp_path / "pool_manifest.csv"
+        with open(manifest_path, "w", newline="") as fh:
+            w = csv.DictWriter(fh, fieldnames=list(manifest_rows[0].keys()))
+            w.writeheader()
+            w.writerows(manifest_rows)
+
+        cf_dir = tmp_path / "cf_output"
+        for pid in ("pool_0000", "pool_0001"):
+            d = cf_dir / pid
+            d.mkdir(parents=True)
+            (d / f"{pid}_rank_001.cif").touch()
+
+        chains = ["A", "B"]
+
+        def _model_for_pool(cif_path, engine):
+            # In pool_0000 (A=prot_A, B=prot_B): prot_A=80, prot_B=60.
+            # In pool_0001 (A=prot_B, B=prot_A): prot_B=60, prot_A=80.
+            is_rev = "pool_0001" in str(cif_path)
+            plddts = np.array([60.0, 60.0, 80.0, 80.0]) if is_rev else np.array([80.0, 80.0, 60.0, 60.0])
+            mock_metrics = MagicMock()
+            mock_metrics.pae = np.full((4, 4), 5.0)
+            mock_metrics.cb_plddts = plddts
+            mock_metrics.iptm_chain_pair = np.array([[0.90, 0.70], [0.70, 0.80]])
+            mock_data = MagicMock()
+            mock_data.token_chain_ids = np.array(["A", "A", "B", "B"])
+            mock_model = MagicMock()
+            mock_model.metrics = mock_metrics
+            mock_model.model_data = mock_data
+            return mock_model
+
+        out_dir = tmp_path / "results_rev"
+        with patch("virus_interactome.interactome_processor.Model", side_effect=_model_for_pool), \
+             patch("virus_interactome.interactome_processor.calculate_ipsae", return_value=_make_ipsae_df(chains)), \
+             patch("virus_interactome.interactome_processor.calculate_LIS_family", return_value=_make_lis_df(chains)), \
+             patch("virus_interactome.interactome_processor.calculate_pdockq2", return_value=_make_pdockq2_df(chains)):
+            df = InteractomeProcessor.process_pooled(manifest_path, cf_dir, out_dir)
+
+        assert len(df) == 1
+        assert df.iloc[0]["PPI"] == "prot_A__prot_B"
+        assert df.iloc[0]["ORF_A"] == "prot_A"
+        assert df.iloc[0]["ORF_B"] == "prot_B"
+        assert df.iloc[0]["n_pools"] == 2
+        assert df.iloc[0]["pLDDT_mean_A"] == pytest.approx(80.0)
+        assert df.iloc[0]["pLDDT_mean_B"] == pytest.approx(60.0)

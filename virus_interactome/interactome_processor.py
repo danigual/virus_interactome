@@ -51,14 +51,14 @@ class InteractomeProcessor:
         Args:
             model_list (List[Union[str, Path]]): A list of paths pointing to the 
                 results to be processed. Can be strings or Path objects.
-            engine (str, optional): The folding engine used. Case-insensitive. 
-                Must be 'af3' or 'boltz'. Defaults to "af3".
-            mode (str, optional): The mode of interaction analysis. Case-insensitive.
-                Must be one of 'monomer', 'intra_pairs', 'inter_pairs', or 'homomers'.
-                Defaults to 'inter_pairs'.
+            engine (Engine or str, optional): The folding engine used. Case-insensitive. 
+                Must be 'af3', 'boltz', or 'colabfold'. Defaults to ``Engine.COLABFOLD``.
+            mode (InteractomeMode or str, optional): The mode of interaction analysis.
+                Case-insensitive. Must be one of 'single' (MONOMER), 'intra_pairs',
+                'inter_pairs', or 'homomers'. Defaults to ``InteractomeMode.INTRA_PAIRS``.
 
         Raises:
-            ValueError: If the provided engine is not supported.
+            ValueError: If the provided engine or mode is not supported.
         """
         try:
             self._engine = Engine(engine.lower()) if isinstance(engine, str) else engine
@@ -203,14 +203,23 @@ class InteractomeProcessor:
 
         return pd.DataFrame(cluster_info_list, columns=columns)
     
-    def _process_ppi(self, model_file: Union[str, Path],
-                    prefix: str = "") -> Tuple[Dict[str, Any], pd.DataFrame]:
+    def _process_ppi(
+        self,
+        model_file: Union[str, Path],
+        prefix: str = "",
+        plot_dir: Union[str, Path, None] = None,
+        save_plots: bool = True,
+    ) -> Tuple[Dict[str, Any], pd.DataFrame]:
         """
-        Processes a single CIF model file using the engine set at construction.
+        Processes a single model file using the engine set at construction.
 
         Args:
-            model_file: Path to the model .cif file.
-            prefix: Substring to strip from the parent directory name when parsing PPI IDs.
+            model_file: Path to the model .cif / .pdb file.
+            prefix: Leading prefix stripped from the parent directory name when parsing PPI IDs.
+            plot_dir: Optional root directory for PNG plots (written under
+                ``plot_dir / parent.name``). When ``None`` and ``save_plots=True``,
+                plots are written next to ``model_file`` (legacy direct-call behaviour).
+            save_plots: If ``False``, skip writing any PNG files.
 
         Returns:
             Tuple of (summary_dict, cluster_data_df).
@@ -218,23 +227,38 @@ class InteractomeProcessor:
         path_obj = Path(model_file)
 
         dir_name = path_obj.parent.name
-        ppi_id = dir_name.replace(prefix, "")
+        ppi_id = dir_name.removeprefix(prefix)
         parts = ppi_id.split("__")
         orf_a = parts[0]
         orf_b = parts[1] if len(parts) > 1 else ""
-        model_number = int(path_obj.stem.split("model_")[-1].split("_")[0])
 
         model = Model(path_obj, self._engine)
+        model_number = model.model_num
         m = model.metrics
         md = model.model_data
-        chain_ids = md.token_chain_ids
+        chain_ids = np.asarray(md.token_chain_ids)
 
-        plddt_path = path_obj.with_name(f"{path_obj.stem}_plddt.png")
-        plot_plddt(m.ca_plddts, md.chain_boundaries_by_res, chain_ids, str(plddt_path))
+        target_plot_dir: Optional[Path] = None
+        if save_plots:
+            if plot_dir is not None:
+                target_plot_dir = Path(plot_dir) / path_obj.parent.name
+                target_plot_dir.mkdir(parents=True, exist_ok=True)
+            else:
+                target_plot_dir = path_obj.parent
 
-        pae_path = path_obj.with_name(f"{path_obj.stem}_pae.png")
-        plot_paes(m.pae, md.chain_boundaries_by_res, set(chain_ids),
-                  f"{m.iptm} ipTM - {m.ptm} pTM", str(pae_path))
+            plddt_path = target_plot_dir / f"{path_obj.stem}_plddt.png"
+            plot_plddt(m.ca_plddts, md.chain_boundaries_by_res, chain_ids, str(plddt_path))
+
+            iptm_label = "N/A" if m.iptm is None else m.iptm
+            ptm_label = "N/A" if m.ptm is None else m.ptm
+            pae_path = target_plot_dir / f"{path_obj.stem}_pae.png"
+            plot_paes(
+                m.pae,
+                md.chain_boundaries_by_res,
+                set(chain_ids),
+                f"{iptm_label} ipTM - {ptm_label} pTM",
+                str(pae_path),
+            )
 
         if self._mode in [InteractomeMode.HOMOMERS, InteractomeMode.MONOMER]:
             return {
@@ -266,14 +290,22 @@ class InteractomeProcessor:
 
         low_coords, cluster_labels = InteractomeProcessor.cluster_pae(submatrix)
 
-        cluster_plot_path = path_obj.with_name(f"{path_obj.stem}_cluster.png")
-        plot_pae_clusters(submatrix, low_coords, cluster_labels, save_name=str(cluster_plot_path))
+        if save_plots and target_plot_dir is not None:
+            cluster_plot_path = target_plot_dir / f"{path_obj.stem}_cluster.png"
+            plot_pae_clusters(submatrix, low_coords, cluster_labels, save_name=str(cluster_plot_path))
 
         cluster_data = InteractomeProcessor.cluster_info(low_coords=low_coords, cluster_labels=cluster_labels)
         if not cluster_data.empty:
             cluster_data["PPI"] = ppi_id
             cluster_data["model_num"] = model_number
             cluster_data["path"] = str(path_obj)
+
+        if m.iptm_chain_pair is None:
+            ptm_chain_a = np.nan
+            ptm_chain_b = np.nan
+        else:
+            ptm_chain_a = float(m.iptm_chain_pair[0][0])
+            ptm_chain_b = float(m.iptm_chain_pair[1][1])
 
         summary_dict = {
             "PPI": ppi_id,
@@ -284,17 +316,20 @@ class InteractomeProcessor:
             "Model_num": model_number,
             "ipTM": m.iptm,
             "pTM": m.ptm,
-            "pTM_chain_A": float(m.iptm_chain_pair[0][0]),
-            "pTM_chain_B": float(m.iptm_chain_pair[1][1]),
+            "pTM_chain_A": ptm_chain_a,
+            "pTM_chain_B": ptm_chain_b,
             **all_metrics,
         }
 
         return summary_dict, cluster_data
     
-    def process_models(self,
-                       output_path: Union[str, Path] = ".",
-                       prefix: str = "", 
-                       **kwargs)-> None:
+    def process_models(
+        self,
+        output_path: Union[str, Path] = ".",
+        prefix: str = "",
+        save_plots: bool = True,
+        **kwargs,
+    ) -> None:
         """
         Orchestrates the parallel processing of protein models and saves results to CSV.
 
@@ -307,10 +342,13 @@ class InteractomeProcessor:
         ----------
         output_path : str or Path, optional
             The directory where output CSV files ('interactome_data.csv' and 'clusters_data.csv')
-            will be saved. Defaults to current directory (".").
+            and plot PNGs ('plots/<dir_name>/') will be saved. Defaults to current directory (".").
         prefix : str, optional
-            A substring to be stripped from directory names when parsing PPI IDs (e.g., to clean
-            up common prefixes in folder structures). Defaults to "".
+            A leading prefix stripped from directory names when parsing PPI IDs via
+            ``removeprefix``. Defaults to "".
+        save_plots : bool, optional
+            If True (default), write per-model PNG plots under ``output_path/plots/<dir_name>/``
+            (never into the input directory). If False, skip writing PNGs.
         **kwargs
             Additional keyword arguments passed directly to `concurrent.futures.ProcessPoolExecutor`.
             Most commonly used to set `max_workers` (e.g., `max_workers=4`) to limit CPU usage.
@@ -361,7 +399,12 @@ class InteractomeProcessor:
         new_clusters_list = []
 
         with concurrent.futures.ProcessPoolExecutor(**kwargs) as executor:
-            worker = partial(self._process_ppi, prefix=prefix)
+            worker = partial(
+                self._process_ppi,
+                prefix=prefix,
+                plot_dir=out_dir / "plots",
+                save_plots=save_plots,
+            )
             results_iterator = tqdm.tqdm(
                 executor.map(worker, models_to_process),
                 total=len(models_to_process),
@@ -381,7 +424,7 @@ class InteractomeProcessor:
         final_interactome_df = pd.concat([interactome_df, new_interactome_df], ignore_index=True)
         final_clusters_df = pd.concat([clusters_df, new_clusters_df], ignore_index=True)
 
-        final_interactome_df.round(2).to_csv(interactome_csv, index=False)
+        final_interactome_df.round(4).to_csv(interactome_csv, index=False)
 
         # Enforce a fixed cluster schema (columns added by cluster_info + _process_ppi bookkeeping).
         _CLUSTER_COLS = [
@@ -391,7 +434,7 @@ class InteractomeProcessor:
         ]
         if not final_clusters_df.empty:
             existing_cols = [c for c in _CLUSTER_COLS if c in final_clusters_df.columns]
-            final_clusters_df[existing_cols].round(2).to_csv(clusters_csv, index=False)
+            final_clusters_df[existing_cols].round(4).to_csv(clusters_csv, index=False)
 
         logger.info(f"Done. Data saved to {out_dir}")
 
@@ -480,36 +523,55 @@ class InteractomeProcessor:
             for chain_b in pool_chains[i + 1:]:
                 protein_a = chain_to_protein[chain_a]
                 protein_b = chain_to_protein[chain_b]
+                # Canonicalize pair order so ORF_A <= ORF_B across all pools
+                if protein_a > protein_b:
+                    chain_a_ord, chain_b_ord = chain_b, chain_a
+                    protein_a, protein_b = protein_b, protein_a
+                else:
+                    chain_a_ord, chain_b_ord = chain_a, chain_b
+
                 ppi_id = f"{protein_a}{ppi_separator}{protein_b}"
 
-                mask_a = chain_ids == chain_a
-                mask_b = chain_ids == chain_b
+                mask_a = chain_ids == chain_a_ord
+                mask_b = chain_ids == chain_b_ord
+                pair_mask = mask_a | mask_b
 
-                idx_a = chain_to_idx[chain_a]
-                idx_b = chain_to_idx[chain_b]
-                iptm_pair = float(m.iptm_chain_pair[idx_a, idx_b])
+                idx_a = chain_to_idx[chain_a_ord]
+                idx_b = chain_to_idx[chain_b_ord]
 
                 len_a = int(mask_a.sum())
                 len_b = int(mask_b.sum())
-                sc_iptm = InteractomeProcessor._size_correct_iptm(iptm_pair, len_a, len_b)
+                if m.iptm_chain_pair is None:
+                    iptm_pair = np.nan
+                    sc_iptm = np.nan
+                    ptm_chain_a = np.nan
+                    ptm_chain_b = np.nan
+                else:
+                    iptm_pair = float(m.iptm_chain_pair[idx_a, idx_b])
+                    sc_iptm = InteractomeProcessor._size_correct_iptm(iptm_pair, len_a, len_b)
+                    ptm_chain_a = float(m.iptm_chain_pair[idx_a][idx_a])
+                    ptm_chain_b = float(m.iptm_chain_pair[idx_b][idx_b])
 
                 pae_ab = m.pae[np.ix_(mask_a, mask_b)]
                 pae_ba = m.pae[np.ix_(mask_b, mask_a)]
 
-                lis_ab   = float(_lis_val(chain_a, chain_b, "LIS"))
-                lis_ba   = float(_lis_val(chain_b, chain_a, "LIS"))
-                lia_ab   = float(_lis_val(chain_a, chain_b, "LIA"))
-                lia_ba   = float(_lis_val(chain_b, chain_a, "LIA"))
-                clis_ab  = float(_lis_val(chain_a, chain_b, "cLIS"))
-                clis_ba  = float(_lis_val(chain_b, chain_a, "cLIS"))
-                clia_ab  = float(_lis_val(chain_a, chain_b, "cLIA"))
-                clia_ba  = float(_lis_val(chain_b, chain_a, "cLIA"))
-                ilis_ab  = float(_lis_val(chain_a, chain_b, "iLIS"))
-                ilis_ba  = float(_lis_val(chain_b, chain_a, "iLIS"))
-                ilia_ab  = float(_lis_val(chain_a, chain_b, "iLIA"))
-                ilia_ba  = float(_lis_val(chain_b, chain_a, "iLIA"))
-                ipsae_ab = _ipsae_val(chain_a, chain_b, "ipSAE")
-                ipsae_ba = _ipsae_val(chain_b, chain_a, "ipSAE")
+                lis_ab   = float(_lis_val(chain_a_ord, chain_b_ord, "LIS"))
+                lis_ba   = float(_lis_val(chain_b_ord, chain_a_ord, "LIS"))
+                lia_ab   = float(_lis_val(chain_a_ord, chain_b_ord, "LIA"))
+                lia_ba   = float(_lis_val(chain_b_ord, chain_a_ord, "LIA"))
+                clis_ab  = float(_lis_val(chain_a_ord, chain_b_ord, "cLIS"))
+                clis_ba  = float(_lis_val(chain_b_ord, chain_a_ord, "cLIS"))
+                clia_ab  = float(_lis_val(chain_a_ord, chain_b_ord, "cLIA"))
+                clia_ba  = float(_lis_val(chain_b_ord, chain_a_ord, "cLIA"))
+                ilis_ab  = float(_lis_val(chain_a_ord, chain_b_ord, "iLIS"))
+                ilis_ba  = float(_lis_val(chain_b_ord, chain_a_ord, "iLIS"))
+                ilia_ab  = float(_lis_val(chain_a_ord, chain_b_ord, "iLIA"))
+                ilia_ba  = float(_lis_val(chain_b_ord, chain_a_ord, "iLIA"))
+                ipsae_ab = _ipsae_val(chain_a_ord, chain_b_ord, "ipSAE")
+                ipsae_ba = _ipsae_val(chain_b_ord, chain_a_ord, "ipSAE")
+
+                pair_plddts = np.concatenate([m.cb_plddts[mask_a], m.cb_plddts[mask_b]])
+                pair_pae = m.pae[np.ix_(pair_mask, pair_mask)]
 
                 results.append({
                     "PPI":        ppi_id,
@@ -518,19 +580,19 @@ class InteractomeProcessor:
                     "Path":       cif_str,
                     "ipTM":       iptm_pair,
                     "size_corrected_ipTM": sc_iptm,
-                    "pTM_chain_A": float(m.iptm_chain_pair[idx_a][idx_a]),
-                    "pTM_chain_B": float(m.iptm_chain_pair[idx_b][idx_b]),
-                    "pLDDT_mean":     float(np.mean(m.cb_plddts)),
+                    "pTM_chain_A": ptm_chain_a,
+                    "pTM_chain_B": ptm_chain_b,
+                    "pLDDT_mean":     float(np.mean(pair_plddts)),
                     "pLDDT_mean_A":   float(np.mean(m.cb_plddts[mask_a])),
                     "pLDDT_mean_B":   float(np.mean(m.cb_plddts[mask_b])),
                     "pLDDT_median_A": float(np.median(m.cb_plddts[mask_a])),
                     "pLDDT_median_B": float(np.median(m.cb_plddts[mask_b])),
-                    "pae_mean":    float(np.mean(m.pae)),
+                    "pae_mean":    float(np.mean(pair_pae)),
                     "pae_mean_A":  float(np.mean(m.pae[np.ix_(mask_a, mask_a)])),
                     "pae_mean_B":  float(np.mean(m.pae[np.ix_(mask_b, mask_b)])),
                     "pae_mean_AB": float(np.mean([np.mean(pae_ab), np.mean(pae_ba)])),
-                    "pDockQ2_AB":  _pdq2_val(chain_a, chain_b),
-                    "pDockQ2_BA":  _pdq2_val(chain_b, chain_a),
+                    "pDockQ2_AB":  _pdq2_val(chain_a_ord, chain_b_ord),
+                    "pDockQ2_BA":  _pdq2_val(chain_b_ord, chain_a_ord),
                     "LIS_AB":  lis_ab,  "LIS_BA":  lis_ba,
                     "LIA_AB":  lia_ab,  "LIA_BA":  lia_ba,
                     "cLIS_AB": clis_ab, "cLIS_BA": clis_ba,
@@ -541,15 +603,15 @@ class InteractomeProcessor:
                     "Best_LIA":  float(max(lia_ab,  lia_ba)),
                     "Best_iLIS": float(max(ilis_ab, ilis_ba)),
                     "Best_iLIA": float(max(ilia_ab, ilia_ba)),
-                    "LIR_AB":   _lis_val(chain_a, chain_b, "LIR"),
-                    "cLIR_AB":  _lis_val(chain_a, chain_b, "cLIR"),
+                    "LIR_AB":   _lis_val(chain_a_ord, chain_b_ord, "LIR"),
+                    "cLIR_AB":  _lis_val(chain_a_ord, chain_b_ord, "cLIR"),
                     "ipSAE_AB":      ipsae_ab,
                     "ipSAE_BA":      ipsae_ba,
                     "max_ipSAE":     float(max(ipsae_ab, ipsae_ba)),
-                    "ipSAE_d0chn_AB": _ipsae_val(chain_a, chain_b, "ipSAE_d0chn"),
-                    "ipSAE_d0chn_BA": _ipsae_val(chain_b, chain_a, "ipSAE_d0chn"),
-                    "ipSAE_d0dom_AB": _ipsae_val(chain_a, chain_b, "ipSAE_d0dom"),
-                    "ipSAE_d0dom_BA": _ipsae_val(chain_b, chain_a, "ipSAE_d0dom"),
+                    "ipSAE_d0chn_AB": _ipsae_val(chain_a_ord, chain_b_ord, "ipSAE_d0chn"),
+                    "ipSAE_d0chn_BA": _ipsae_val(chain_b_ord, chain_a_ord, "ipSAE_d0chn"),
+                    "ipSAE_d0dom_AB": _ipsae_val(chain_a_ord, chain_b_ord, "ipSAE_d0dom"),
+                    "ipSAE_d0dom_BA": _ipsae_val(chain_b_ord, chain_a_ord, "ipSAE_d0dom"),
                 })
 
         return results
@@ -676,19 +738,19 @@ class InteractomeProcessor:
 
     @staticmethod
     def _extract_monomer_plddt(
-        cif_path: Path,
-        engine: str,
+        cif_path: Union[str, Path],
+        engine: Union[Engine, str],
     ) -> Dict[str, Any]:
         """
         Extracts pLDDT statistics from a single-chain (monomer) CIF file.
 
         Parameters
         ----------
-        cif_path : Path
+        cif_path : str or Path
             Path to the monomer ``.cif`` model file.
-        engine : str
+        engine : Engine or str
             Engine that produced the file. One of ``'af3'``, ``'boltz'``, ``'boltz2'``,
-            ``'colabfold'``.
+            ``'colabfold'`` (or an :class:`Engine` enum member).
 
         Returns
         -------
@@ -701,10 +763,21 @@ class InteractomeProcessor:
             "plddt_median": np.nan,
             "n_residues": np.nan,
         }
+        if isinstance(engine, Engine):
+            engine_enum = engine
+        else:
+            norm = str(engine).lower()
+            if norm == "boltz2":
+                norm = "boltz"
+            try:
+                engine_enum = Engine(norm)
+            except ValueError:
+                valid = ", ".join(e.value for e in Engine)
+                raise ValueError(f"Unsupported engine {engine!r}; expected one of: {valid}, boltz2")
+
         try:
-            engine_norm = "boltz" if str(engine).lower() == "boltz2" else engine
-            model  = Model(cif_path, engine=engine_norm)
-            plddts = model._metrics.ca_plddts
+            model  = Model(cif_path, engine=engine_enum)
+            plddts = model.metrics.ca_plddts
             return {
                 "plddt_mean":   float(np.mean(plddts)),
                 "plddt_median": float(np.median(plddts)),
@@ -713,6 +786,14 @@ class InteractomeProcessor:
         except Exception as exc:
             logger.warning(f"Could not extract pLDDT from {cif_path}: {exc}")
             return nan_result
+
+    @staticmethod
+    def _monomer_worker(cif_path: Path, engine: Engine, prefix: str = "") -> Dict[str, Any]:
+        """Picklable worker for :meth:`process_monomers`."""
+        dir_name = cif_path.parent.name
+        protein_id = dir_name.removeprefix(prefix)
+        stats = InteractomeProcessor._extract_monomer_plddt(cif_path, engine)
+        return {"protein_id": protein_id, "cif_path": str(cif_path), **stats}
 
     def process_monomers(
         self,
@@ -733,8 +814,8 @@ class InteractomeProcessor:
         output_path : str or Path, optional
             Directory where ``monomer_data.csv`` is saved. Defaults to ``"."``.
         prefix : str, optional
-            Substring stripped from folder names when parsing the protein ID.
-            Defaults to ``""``.
+            Leading prefix stripped from folder names when parsing the protein ID
+            via ``removeprefix``. Defaults to ``""``.
         **kwargs
             Forwarded to :class:`concurrent.futures.ProcessPoolExecutor`
             (e.g. ``max_workers=4``).
@@ -782,16 +863,16 @@ class InteractomeProcessor:
 
         logger.info(f"Processing {len(models_to_process)} monomer models...")
 
-        def _worker(cif_path: Path) -> Dict[str, Any]:
-            dir_name = cif_path.parent.name
-            protein_id = dir_name.replace(prefix, "")
-            stats = InteractomeProcessor._extract_monomer_plddt(cif_path, self._engine)
-            return {"protein_id": protein_id, "cif_path": str(cif_path), **stats}
+        worker = partial(
+            InteractomeProcessor._monomer_worker,
+            engine=self._engine,
+            prefix=prefix,
+        )
 
         new_rows: list = []
         with concurrent.futures.ProcessPoolExecutor(**kwargs) as executor:
             for row in tqdm.tqdm(
-                executor.map(_worker, models_to_process),
+                executor.map(worker, models_to_process),
                 total=len(models_to_process),
                 desc="Processing Monomers",
             ):
@@ -799,7 +880,7 @@ class InteractomeProcessor:
 
         new_df = pd.DataFrame(new_rows)
         final_df = pd.concat([existing_df, new_df], ignore_index=True)
-        final_df = final_df.round(2)
+        final_df = final_df.round(4)
         final_df.to_csv(monomer_csv, index=False)
         logger.info(f"Monomer data saved to {monomer_csv}")
         return final_df
