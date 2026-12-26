@@ -151,7 +151,9 @@ processor.process_models(output_path="3_results/", max_workers=8)
 
 For each `.cif` file:
 
-1. **Metadata parsing** — extracts `PPI` id and model number from the directory/filename convention `{idA}__{idB}/..._model_N.cif`.
+1. **Metadata parsing** — extracts `PPI` id and model number from the directory/filename convention:
+   - **AF3 / Boltz-2:** 0-based `model_N` (AF3 strips a leading `fold_` via `removeprefix` and splits with `rsplit("_model_", 1)`).
+   - **ColabFold:** 1-based rank extracted from the anchored `_(unrelaxed|relaxed)_rank_NNN_` token (`rank_001` = best-ranked model).
 
 2. **Full data loading** — engine-specific parsers (`process_full_data_af3`, `process_full_data_boltz`, `process_full_data_colabfold`) extract:
    - `pae` — full PAE matrix (N×N, Å).
@@ -162,7 +164,8 @@ For each `.cif` file:
    - `iptm_chain_pair` — per-chain-pair ipTM matrix.
    - `msa_depth`, `msa_coverage` — MSA statistics.
 
-3. **Plotting (per model):**
+3. **Plotting (per model, when `save_plots=True`, default):**
+   - Written under `{output_path}/plots/{idA}__{idB}/` (the input directory is treated as read-only).
    - pLDDT profile → `*_plddt.png`
    - PAE matrix with chain delimiters → `*_pae.png`
 
@@ -182,7 +185,7 @@ For each `.cif` file:
    - Extracts the inter-chain PAE submatrix (A→B and B→A, symmetrized by mean).
    - Thresholds low-PAE regions (default < 15 Å) and runs DBSCAN (`eps=10.0`, `min_samples=5`).
    - `cluster_info()` computes per-cluster geometry: `x_len`, `y_len`, `center_x`, `center_y`, `cluster_ratio` (aspect ratio = max_side / min_side).
-   - Cluster plot → `*_cluster.png`
+   - Cluster plot → `{output_path}/plots/{idA}__{idB}/*_cluster.png` (when `save_plots=True`)
 
 6. **Resume logic** — if `interactome_data.csv` already exists, already-processed folders are skipped.
 
@@ -254,8 +257,8 @@ InteractomeProcessor.process_pooled(
 
 **Pipeline (`_process_pool_model`, classmethod `process_pooled`):**
 1. Reads the manifest → finds `{cf_output_dir}/{pool_id}/*.cif` for every pool.
-2. Loads each pool CIF once, computes the full metric set, then slices it per chain pair → one dict per unique protein pair, with `ipTM` and `size_corrected_ipTM` (Todor et al. 2026 size correction: `iptm − (−0.0363 + 0.00447 × sqrt(len_a + len_b))`, applied via `_size_correct_iptm`).
-3. Averages metrics over ranks within a pool, then over pools for pairs that appear in more than one (tracked via `n_pools`).
+2. Loads each pool CIF once, computes the full metric set, then slices it per chain pair → one dict per canonical protein pair (`A__B` == `B__A`, sorted alphabetically, with pair-scoped `pLDDT_mean` and `pae_mean`), plus `ipTM` and `size_corrected_ipTM` (Todor et al. 2026 size correction: `iptm − (−0.0363 + 0.00447 × sqrt(len_a + len_b))`, applied via `_size_correct_iptm`).
+3. Averages metrics over ranks within a pool, then over pools for pairs that appear in more than one (tracked via `n_pools`). Numeric columns are rounded to 4 decimals (consistent with `process_models` and `process_monomers`).
 4. Writes `interactome_data.csv` with the **same schema** as `process_models` — `InteractomeAnalyzer` loads it unchanged, no special-casing needed downstream.
 
 ---
@@ -329,9 +332,9 @@ network_df = analyzer.compute_network_properties(weight_col="ipSAE_d0dom_AB", mi
 analyzer.plot_network(network_df, color_by="degree", size_by="weighted_degree")
 ```
 
-- `_build_ppi_graph(...)` — private helper; aggregates multi-rank rows per PPI (`_aggregate_per_ppi`, shared with validation) and builds an undirected weighted `nx.Graph`.
-- `compute_network_properties(...)` — returns a DataFrame with 9 metrics per protein: `degree`, `weighted_degree`, `betweenness`, `closeness`, `eigenvector`, `clustering_coefficient`, `is_hub`, `is_bottleneck`. Hub/bottleneck flags use adaptive thresholds (mean + 1σ).
-- `plot_network(...)` — spring layout; node size/colour configurable; red border = hub, blue border = bottleneck; labels shown for top-N nodes only.
+- `_build_ppi_graph(..., include_self_loops=False)` — private helper; canonicalises `A__B`/`B__A`, aggregates multi-rank rows per PPI (`_aggregate_per_ppi`, shared with validation), and builds an undirected weighted `nx.Graph` (homodimer self-loops excluded by default).
+- `compute_network_properties(..., include_self_loops=False)` — returns a DataFrame with 8 metrics per protein: `degree`, `weighted_degree`, `betweenness`, `closeness`, `eigenvector`, `clustering_coefficient`, `is_hub`, `is_bottleneck`. Weighted `betweenness` converts confidence weights to shortest-path distances via `distance = 1 / weight` (filtering non-finite/non-positive weights); hub/bottleneck flags use adaptive thresholds (mean + 1σ).
+- `plot_network(..., include_self_loops=False)` — spring layout; node size/colour configurable; red border = hub, blue border = bottleneck; labels shown for top-N nodes only.
 
 ### 4.2c Database Cross-validation
 
@@ -349,8 +352,8 @@ summary = analyzer.validation_summary(validated_df, group_by="Tier", known_ppis=
 ```
 
 - `DatabaseClient.from_file(path, col_a, col_b, filters, extra_cols)` — loads a reference PPI table; pairs are normalised to a directionality-agnostic `frozenset`/sorted-tuple representation (`{A,B}` == `{B,A}`).
-- `validate_against_database(known_ppis, id_map=None, ppi_separator="__", model_agg="mean")` — adds an `experimental_support` column (`True`/`False`/`NaN`) to a per-PPI aggregated DataFrame. `id_map` translates IDs when the reference DB uses a different naming scheme (default `None` = IDs already match).
-- `validation_summary(validated_df, group_by, known_ppis)` — precision / recall / F1 per group (e.g. per `Tier`) plus an `Overall` row. Recall denominator = experimental PPIs where **both** proteins are reachable in the predicted interactome (avoids penalising for proteins never modeled).
+- `validate_against_database(known_ppis, id_map=None, ppi_separator="__", model_agg="mean", weight_col=None)` — canonicalises `A__B`/`B__A` and adds an `experimental_support` column (`True`/`False`/`NaN`) to a per-PPI aggregated DataFrame (`model_agg="best"` selects the row with highest `weight_col` per pair). `id_map` translates IDs when the reference DB uses a different naming scheme (default `None` = IDs already match).
+- `validation_summary(validated_df, group_by, known_ppis, id_map=None)` — precision / recall / F1 per group (e.g. per `Tier`) plus an `Overall` row. Applies `id_map` when computing the recall denominator (experimental PPIs where **both** proteins are reachable in the predicted interactome, avoiding penalising for proteins never modeled).
 
 ### 4.3 Confidence Landscape Visualization
 
@@ -535,12 +538,9 @@ ppi_data/{virus}/
 │   │   ├── index.csv
 │   │   ├── {engine}_{idA}__{idB}.json/.yaml
 │   │   └── colabfold_input.csv       (ColabFold only)
-│   └── output/
+│   └── output/                       (read-only input to InteractomeProcessor)
 │       └── {idA}__{idB}/
-│           ├── *model_0.cif ... *model_N.cif
-│           ├── *_plddt.png
-│           ├── *_pae.png
-│           └── *_cluster.png
+│           └── *model_0.cif ... *model_N.cif
 ├── 2_mono/
 │   ├── input/
 │   └── output/
@@ -550,6 +550,11 @@ ppi_data/{virus}/
     ├── interactome_data.csv
     ├── clusters_data.csv
     ├── monomer_data.csv
+    ├── plots/
+    │   └── {idA}__{idB}/
+    │       ├── *_plddt.png
+    │       ├── *_pae.png
+    │       └── *_cluster.png
     └── prot_peptide/
         └── {binder}/
             ├── reference_{binder}.pdb

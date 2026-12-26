@@ -50,7 +50,7 @@ Non-goals (for now)
 - An MCP wrapper around the reviewer CLI: no gain over a script today; can be added on top later.
 - Deciding every place where the reviewer enters the workflow beyond the four checkpoints (Daniel: "más adelante").
 - Migrating the existing notebooks: that is part of the re-analysis, done task by task under this workflow.
-- Converting the 97 pending PDFs: next task, after this design.
+- Converting the 97 pending PDFs: completed (268 full-text papers ingested in `raw/papers/` and `wiki/papers/`).
 
 ## 3. Constraints
 - Lab machine PC-MJR-002, no sudo; heavy things on `/media/DATA`, not on `/`.
@@ -155,10 +155,13 @@ decision goes to `wiki/decisions/` when it is a project decision, or to the revi
 - Script language and tests (unit tests for the prompt builder and the verdict parser).
 - File naming details, `specs/_TEMPLATE.md` wording.
 
-## 7. Order of work (status as of 2026-12-23)
+## 7. Order of work (status as of 2026-12-26)
 1. **Done:** Decisions to the vault (`wiki/decisions/`, `AGENTS.md`) + migration of private agent memory.
 2. **Done:** `specs/WORKFLOW.md` + `specs/_TEMPLATE.md` + this design document.
 3. **Done:** Review script (`tools/review/review.py`, TDD), verified read-only flags (`READONLY.md`), `REVIEWER.md`,
    and first real `intent` review on this design (`tfm/reviews/2026-12-23-agent-workflow-intent.md`).
 4. **Done:** `analysis/` + `config/` skeleton (no notebook migration yet).
-Next: audit the 590 legacy unit tests on code entry, then re-analysis tasks.
+5. **Done:** Scientific-core code & legacy test audit (`wiki/open-questions/2026-12-23-core-code-and-tests-audit.md`)
+   and all 4 fix blocks (`1A`, `1B`, `2`, `3`) completed under `specs/WORKFLOW.md` with Claude `intent` + `code`
+   reviews (`737` passing unit tests).
+Next: re-analysis phase (or optional audit of remaining non-core modules).
