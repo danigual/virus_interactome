@@ -662,12 +662,13 @@ def test_main_happy_path_writes_review(
 
     body = "Everything matches the intent.\n\nVERDICT: OK\n"
 
-    def spy_reviewer(reviewer, reviewer_bin, prompt, cwd, add_dirs, timeout_s=900):
+    def spy_reviewer(reviewer, reviewer_bin, prompt, cwd, add_dirs, timeout_s=900, model=None):
         seen["reviewer"] = reviewer
         seen["reviewer_bin"] = reviewer_bin
         seen["prompt"] = prompt
         seen["cwd"] = cwd
         seen["add_dirs"] = add_dirs
+        seen["model"] = model
         return (body, "claude-sonnet-5-5")
 
     monkeypatch.setattr(review, "run_reviewer", spy_reviewer)
@@ -730,7 +731,7 @@ def test_main_reviewer_override_and_second_run_same_day(
         ]
     )
 
-    def spy_reviewer(reviewer, reviewer_bin, prompt, cwd, add_dirs, timeout_s=900):
+    def spy_reviewer(reviewer, reviewer_bin, prompt, cwd, add_dirs, timeout_s=900, model=None):
         calls.append((reviewer, reviewer_bin))
         return next(responses)
 
@@ -775,3 +776,23 @@ def test_main_reviewer_override_and_second_run_same_day(
     assert "model: gemini-3-pro" in second_content
     assert "verdict: OK" in second_content
     assert "Fixed in second pass." in second_content
+
+
+def test_build_reviewer_command_includes_model_when_set(tmp_path: Path) -> None:
+    cmd = review.build_reviewer_command(
+        reviewer="claude",
+        reviewer_bin="/home/daniel/.local/bin/claude",
+        prompt="hello",
+        add_dirs=[tmp_path],
+        model="opus",
+    )
+    idx = cmd.index("--model")
+    assert cmd[idx + 1] == "opus"
+
+    cmd_default = review.build_reviewer_command(
+        reviewer="claude",
+        reviewer_bin="/home/daniel/.local/bin/claude",
+        prompt="hello",
+        add_dirs=[tmp_path],
+    )
+    assert "--model" not in cmd_default

@@ -2,6 +2,7 @@
   "vault_dir": "/path/to/tfm-vault",
   "data_dir": "/path/to/ppi_data",
   "reviewer": "claude",
+  "reviewer_model": "opus",
   "reviewers": {
     "claude": "/path/to/claude",
     "agy": "/path/to/agy"

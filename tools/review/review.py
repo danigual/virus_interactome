@@ -151,7 +151,11 @@ def resolve_reviewer(
 
 
 def build_reviewer_command(
-    reviewer: str, reviewer_bin: str, prompt: str, add_dirs: list[Path]
+    reviewer: str,
+    reviewer_bin: str,
+    prompt: str,
+    add_dirs: list[Path],
+    model: str | None = None,
 ) -> list[str]:
     """Build the verified read-only command for the selected reviewer CLI."""
     if reviewer == "claude":
@@ -173,6 +177,8 @@ def build_reviewer_command(
             "--output-format",
             "json",
         ]
+        if model:
+            cmd.extend(["--model", model])
         for directory in add_dirs:
             cmd.extend(["--add-dir", str(directory)])
         return cmd
@@ -210,9 +216,10 @@ def run_reviewer(
     cwd: Path,
     add_dirs: list[Path],
     timeout_s: int = DEFAULT_TIMEOUT_S,
+    model: str | None = None,
 ) -> tuple[str, str]:
     """Execute the configured reviewer read-only and return (body, model)."""
-    cmd = build_reviewer_command(reviewer, reviewer_bin, prompt, add_dirs)
+    cmd = build_reviewer_command(reviewer, reviewer_bin, prompt, add_dirs, model=model)
     try:
         proc = subprocess.run(
             cmd,
@@ -297,6 +304,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--paths", nargs="*", default=[])
     parser.add_argument("--note", default=None)
     parser.add_argument("--reviewer", default=None)
+    parser.add_argument("--model", default=None)
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG_PATH)
     parser.add_argument("--reviewer-md", type=Path, default=DEFAULT_REVIEWER_MD)
     parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT_S)
@@ -331,6 +339,7 @@ def main(argv: list[str] | None = None) -> int:
             author_note=args.note,
         )
 
+        requested_model = args.model or config.get("reviewer_model") or None
         body, model = run_reviewer(
             reviewer=reviewer,
             reviewer_bin=reviewer_bin,
@@ -338,6 +347,7 @@ def main(argv: list[str] | None = None) -> int:
             cwd=vault_dir,
             add_dirs=[REPO_ROOT],
             timeout_s=args.timeout,
+            model=requested_model,
         )
         verdict = parse_verdict(body)
         reviewer_version = get_reviewer_version(reviewer_bin)
@@ -358,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
             "verdict": verdict,
         }
         out_path.write_text(render_review(meta, body), encoding="utf-8")
-        print(f"Review written to {out_path} (VERDICT: {verdict})")
+        print(f"Review written to {out_path} (VERDICT: {verdict}, MODEL: {model})")
         return 0
     except (ValueError, RuntimeError, OSError, KeyError, json.JSONDecodeError) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
