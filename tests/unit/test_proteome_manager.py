@@ -743,14 +743,14 @@ class TestSearchPdbSequence:
         mock_response = Mock()
         mock_response.json.return_value = {
             "result_set": [
-                {"identifier": "4HHB_A", "score": 0.9},
-                {"identifier": "1ABC_B", "score": 0.5},
+                {"identifier": "4HHB_1", "score": 0.9},
+                {"identifier": "1ABC_2", "score": 0.5},
             ]
         }
         with patch("requests.post", return_value=mock_response):
             df = ProteomeManager.search_pdb_sequence("MKTAYIAK", protein_name="P1")
         assert list(df["PDB_code"]) == ["4HHB", "1ABC"]
-        assert list(df["PDB_chain"]) == ["A", "B"]
+        assert list(df["PDB_chain"]) == ["1", "2"]
         assert list(df["protein_name"]) == ["P1", "P1"]
 
     def test_empty_result_set_returns_empty_dataframe(self):
@@ -779,16 +779,17 @@ class TestScreenProteomeAgainstPdb:
         pm = self._make_pm()
         hit_df = pd.DataFrame({
             "protein_name": ["P1"],
-            "PDB_ID": ["4HHB_A"],
+            "PDB_ID": ["4HHB_1"],
             "PDB_code": ["4HHB"],
-            "PDB_chain": ["A"],
+            "PDB_chain": ["1"],
             "score": [0.9],
         })
         mock_mol = Mock()
-        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR"}
+        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             result = pm.screen_proteome_against_pdb()
+        mock_mol.getSequence.assert_called_once_with(dict_key="segid")
         assert not result.empty
         assert {"alignment_score", "coverage", "identity", "gaps"} <= set(result.columns)
         assert list(result["protein_name"]) == ["P1"]
@@ -805,13 +806,13 @@ class TestScreenProteomeAgainstPdb:
         pm = self._make_pm()
         hit_df = pd.DataFrame({
             "protein_name": ["P1", "P1"],
-            "PDB_ID": ["4HHB_A", "1ABC_B"],
+            "PDB_ID": ["4HHB_1", "1ABC_2"],
             "PDB_code": ["4HHB", "1ABC"],
-            "PDB_chain": ["A", "B"],
+            "PDB_chain": ["1", "2"],
             "score": [0.9, 0.05],
         })
         mock_mol = Mock()
-        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR", "B": "GVALSKMNQT"}
+        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR", "2": "GVALSKMNQT"}
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
@@ -1177,22 +1178,22 @@ def test_summary_return_annotation_is_dict():
 
 
 class TestSearchPdbSequenceContract:
-    def test_sends_polymer_instance_and_timeout_and_parses_dot_identifier(self):
+    def test_sends_polymer_entity_and_timeout_and_parses_entity_identifier(self):
         mock_response = Mock()
         mock_response.json.return_value = {
             "result_set": [
-                {"identifier": "4HHB.A", "score": 0.92},
-                {"identifier": "1ABC.B", "score": 0.60},
+                {"identifier": "4HHB_1", "score": 0.92},
+                {"identifier": "1ABC_2", "score": 0.60},
             ]
         }
         with patch("requests.post", return_value=mock_response) as mock_post:
             df = ProteomeManager.search_pdb_sequence("MKTAYIAK", protein_name="P1", timeout=15)
 
         _, kwargs = mock_post.call_args
-        assert kwargs["json"]["return_type"] == "polymer_instance"
+        assert kwargs["json"]["return_type"] == "polymer_entity"
         assert kwargs["timeout"] == 15
         assert list(df["PDB_code"]) == ["4HHB", "1ABC"]
-        assert list(df["PDB_chain"]) == ["A", "B"]
+        assert list(df["PDB_chain"]) == ["1", "2"]
 
     def test_default_timeout_passed_to_requests_post(self):
         mock_response = Mock()
@@ -1256,9 +1257,9 @@ class TestScreenProteomeAgainstPdbContract:
         pm.sequences = {"P1": "MKTAYIAKQR"}
         hit_df = pd.DataFrame({
             "protein_name": ["P1"],
-            "PDB_ID": ["1ABC.B"],
+            "PDB_ID": ["1ABC_2"],
             "PDB_code": ["1ABC"],
-            "PDB_chain": ["B"],
+            "PDB_chain": ["2"],
             "score": [0.05],
         })
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df):
@@ -1266,39 +1267,40 @@ class TestScreenProteomeAgainstPdbContract:
         assert isinstance(result, pd.DataFrame)
         assert result.empty
 
-    def test_missing_chain_id_in_molecule_skips_with_warning(self, caplog):
+    def test_missing_entity_id_in_molecule_skips_with_warning(self, caplog):
         pm = ProteomeManager()
         pm.sequences = {"P1": "MKTAYIAKQR"}
         hit_df = pd.DataFrame({
             "protein_name": ["P1", "P1"],
-            "PDB_ID": ["4HHB.Z", "4HHB.A"],
+            "PDB_ID": ["4HHB_9", "4HHB_1"],
             "PDB_code": ["4HHB", "4HHB"],
-            "PDB_chain": ["Z", "A"],
+            "PDB_chain": ["9", "1"],
             "score": [0.95, 0.90],
         })
         mock_mol = Mock()
-        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR"}
+        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
 
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             with caplog.at_level(logging.WARNING):
                 result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
 
+        mock_mol.getSequence.assert_called_with(dict_key="segid")
         assert caplog.text
-        assert list(result["PDB_chain"]) == ["A"]
+        assert list(result["PDB_chain"]) == ["1"]
 
-    def test_all_hits_missing_chain_returns_empty_dataframe(self, caplog):
+    def test_all_hits_missing_entity_returns_empty_dataframe(self, caplog):
         pm = ProteomeManager()
         pm.sequences = {"P1": "MKTAYIAKQR"}
         hit_df = pd.DataFrame({
             "protein_name": ["P1"],
-            "PDB_ID": ["4HHB.Z"],
+            "PDB_ID": ["4HHB_9"],
             "PDB_code": ["4HHB"],
-            "PDB_chain": ["Z"],
+            "PDB_chain": ["9"],
             "score": [0.95],
         })
         mock_mol = Mock()
-        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR"}
+        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
 
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
@@ -1308,6 +1310,51 @@ class TestScreenProteomeAgainstPdbContract:
         assert caplog.text
         assert isinstance(result, pd.DataFrame)
         assert result.empty
+
+    def test_real_cif_entity_id_joins_with_moleculekit_segid(self):
+        """Real moleculekit CIFread maps label_entity_id -> segid ('1', '2'), matching RCSB polymer_entity."""
+        from moleculekit.molecule import Molecule as RealMolecule
+
+        af3_cif = (
+            Path(__file__).parent.parent
+            / "data"
+            / "af3_dummy_example"
+            / "fold_adv5_pvi_protease_model_0.cif"
+        )
+        real_mol = RealMolecule(str(af3_cif))
+        entity_1_seq = real_mol.getSequence(dict_key="segid")["1"]
+
+        pm = ProteomeManager()
+        pm.sequences = {"pVI": entity_1_seq[:30]}
+        hit_df = pd.DataFrame({
+            "protein_name": ["pVI"],
+            "PDB_ID": ["TEST_1"],
+            "PDB_code": ["TEST"],
+            "PDB_chain": ["1"],
+            "score": [0.95],
+        })
+        with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
+             patch("virus_interactome.proteome_manager.Molecule", return_value=real_mol):
+            result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
+
+        assert len(result) == 1
+        assert result.iloc[0]["PDB_chain"] == "1"
+        assert result.iloc[0]["coverage"] == pytest.approx(100.0)
+
+    def test_load_proteome_parse_error_preserves_prior_state(self, tmp_path):
+        pm = ProteomeManager()
+        pm.sequences = {"KEEP": "MKTAY"}
+        pm.identity_table = pd.DataFrame({"ORF1": ["KEEP"], "ORF2": ["KEEP"], "Identity": [1.0]})
+        bad_fasta = tmp_path / "broken.fa"
+        bad_fasta.write_text(">X\nMKTAY\n")
+
+        with patch("Bio.SeqIO.parse", side_effect=RuntimeError("corrupt stream")):
+            with pytest.raises(RuntimeError, match="corrupt stream"):
+                pm.load_proteome(str(bad_fasta))
+
+        assert pm.ids == ("KEEP",)
+        assert pm.identity_table is not None
+        assert len(pm.identity_table) == 1
 
 
 class TestLoadModelInfoContract:

@@ -3,17 +3,17 @@
 
 ## Intent
 
-**What.** Fix the audited bugs and test gaps (`wiki/open-questions/2026-12-26-secondary-modules-audit.md`) in `virus_interactome/proteome_manager.py` and `virus_interactome/foldseek.py`, update `tests/unit/test_proteome_manager.py` (removing bug-freezing mocks), and consolidate the 13 existing Foldseek tests currently tucked inside `tests/unit/test_interactome_analyzer.py:1759-1904` (3 of which freeze the `glob("/*tsv")` and `return None` bugs) into a dedicated, expanded mocked test suite `tests/unit/test_foldseek.py` (removing the migrated Foldseek classes and unused `FoldseekClient` import from `test_interactome_analyzer.py`).
+**What.** Fix the audited bugs and test gaps (`wiki/open-questions/2026-12-26-secondary-modules-audit.md`) in `virus_interactome/proteome_manager.py` and `virus_interactome/foldseek.py`, update `tests/unit/test_proteome_manager.py` (removing bug-freezing mocks), and consolidate the 22 existing Foldseek tests previously split across `tests/unit/test_interactome_analyzer.py` (9 in lines 1043–1175 + 13 in lines 1759–1904) into a dedicated, expanded mocked test suite `tests/unit/test_foldseek.py` (removing the migrated Foldseek classes and unused imports from `test_interactome_analyzer.py`).
 
 **Why.**
-- **`proteome_manager.py`:** Importing `virus_interactome` currently executes `logging.basicConfig(level=logging.INFO)` at module import time; `load_proteome()` / `filter_proteome()` leave `_ids_cache` stale and retain stale derived state (and `filter_proteome("P1")` iterates characters); `load_model_info()` crashes on monomer `iptm=None` in pandas ≥ 2.0, pickles `self` per worker, and double-counts ColabFold relaxed+unrelaxed PDBs; `search_pdb_sequence()` queries RCSB `"polymer_entity"` (`4HHB_1`) instead of `"polymer_instance"` (`4HHB.A`), crashing `screen_proteome_against_pdb()`; `align_sequences()` divides target coverage by query length; `describe_orf()` crashes on 1-ORF proteomes and `iptm=None`; `view()` emits invalid `mm #2-1 to #1`, mismatches sorted models with unsorted PAE, and fails on Boltz.
-- **`foldseek.py`:** Currently lacks a dedicated test file (13 legacy tests sit inside `tests/unit/test_interactome_analyzer.py`, 3 freezing the bugs below); `glob("/*tsv")` silently returns the 1st protein's TSV for every subsequent protein in a shared `out_dir`; pLDDT filtering crashes on empty selection (`mol.filter("()")`), builds fragile `" or "` strings, and mutates `cif_path` before deriving `protein_id` (renaming outputs to `{stem}_filtered.tsv`); stray `print(response.json())` crashes outside `try`; `_submit`/`search` return `None` violating `-> Path` (deliberate contract fix approved by Daniel: switching `None` → `RuntimeError` aligns runtime behavior with the declared `-> Path` return type and docstring; verified no in-package callers depend on `None`); `_poll` drifts from wall-clock time, allows infinite loops on `poll_interval <= 0`, and ignores `"UNKNOWN"`/`"MAINTENANCE"` terminal statuses.
+- **`proteome_manager.py`:** Importing `virus_interactome` currently executes `logging.basicConfig(level=logging.INFO)` at module import time; `load_proteome()` / `filter_proteome()` leave `_ids_cache` stale and retain stale derived state (and `filter_proteome("P1")` iterates characters); `load_model_info()` crashes on monomer `iptm=None` in pandas ≥ 2.0, pickles `self` per worker, and double-counts ColabFold relaxed+unrelaxed PDBs; `screen_proteome_against_pdb()` calls deprecated `mol.sequence()`, crashes with `KeyError: 'alignment_score'` when all hits fall below `score_cutoff`, omits `timeout` on `requests.post`, and lacks a guard on missing entity keys (empirically verified on `moleculekit` CIFread: `label_entity_id → segid`, so RCSB `"return_type": "polymer_entity"` returning `"4HHB_1"` joins cleanly with `mol.getSequence(dict_key="segid")` — correcting the earlier audit hypothesis that `mol.sequence()` used chain letters); `align_sequences()` divides target coverage by query length; `describe_orf()` crashes on 1-ORF proteomes and `iptm=None`; `view()` emits invalid `mm #2-1 to #1`, mismatches sorted models with unsorted PAE, and fails on Boltz.
+- **`foldseek.py`:** Currently lacks a dedicated test file (22 legacy tests sit inside `tests/unit/test_interactome_analyzer.py`, several freezing the bugs below); `glob("/*tsv")` silently returns the 1st protein's TSV for every subsequent protein in a shared `out_dir`; pLDDT filtering crashes on empty selection (`mol.filter("()")`), builds fragile `" or "` strings, and mutates `cif_path` before deriving `protein_id` (renaming outputs to `{stem}_filtered.tsv`); stray `print(response.json())` crashes outside `try`; `_submit`/`search` return `None` violating `-> Path` (deliberate contract fix approved by Daniel: switching `None` → `RuntimeError` aligns runtime behavior with the declared `-> Path` return type and docstring; verified no in-package callers depend on `None`); `_poll` drifts from wall-clock time, allows infinite loops on `poll_interval <= 0`, and ignores `"UNKNOWN"`/`"MAINTENANCE"` terminal statuses.
 
 **Never (anti-goals; breaking any of these is a blocker).**
 1. Never change parked confidence thresholds (`wiki/decisions/2026-12-20-thresholds-parked-until-reanalysis.md`).
 2. Never make live network calls in unit tests (all RCSB and Foldseek HTTP calls in `tests/unit/` must be mocked).
 3. Never hard-code machine paths or touch `/media/DATA/ppi_data/aav/`.
-4. Never modify external tool integrations (RCSB Search API v2, Foldseek `/api/ticket`, ChimeraX `.cxc`, `moleculekit`) without empirical or official-doc verification (all verified and logged in `bitacora/2026-12-27.md`: RCSB v2 `polymer_instance` returns `PDB.CHAIN`; `moleculekit` `mol.filter(bool_mask)` filters 3518 → 1738 atoms; ChimeraX v1.12 `view()` `.cxc` exits 0; Foldseek `mmseqs-web` statuses verified).
+4. Never modify external tool integrations (RCSB Search API v2, Foldseek `/api/ticket`, ChimeraX `.cxc`, `moleculekit`) without empirical or official-doc verification (all verified and logged in `bitacora/2026-12-27.md`: RCSB v2 `polymer_entity` `"4HHB_1"` matches `moleculekit` `CIFread` `segid` via `mol.getSequence(dict_key="segid")` verified on local AF3 CIF; `moleculekit` `mol.filter(bool_mask)` filters 3518 → 1738 atoms; ChimeraX v1.12 `view()` `.cxc` exits 0; Foldseek `mmseqs-web` statuses verified).
 5. Never silently break public-API contracts without explicit spec documentation and Daniel's approval (the deliberate `FoldseekClient.search()` `None → RuntimeError` fix and `force=False` parameter are explicitly approved here).
 
 **Workflow roles (`specs/WORKFLOW.md`):** Subagent A (Test Writer, without reading implementation bodies) writes/updates tests from this Contract; Subagent B (Test Gap Hunter) audits edge cases; the Orchestrator implements and runs `pytest`; Claude runs `intent` and `code` reviews before commit.
@@ -30,7 +30,7 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
 - **`normalize_fasta_headers(inputpath, outputpath, header_parser=None)`:** Strips both `\r` and `\n` (`line[1:].rstrip("\r\n")`) so CRLF FASTA files produce clean headers.
 - **`load_proteome(fasta_file)`:**
   - If `fasta_file is None`, returns `None` unchanged.
-  - Resets derived state before loading (`self.invalid_sequences = {}`, `self.high_similarity_pairs = []`, `self.identity_table = None`, `self.sequence_properties = None`, `self.model_info_by_model = None`, `self.model_info_by_orf = None`, `self._model_engine = None`; removes/clears `orf_models` if present) and invalidates `self._ids_cache = None` (via `self.sequences = proteome_dict`).
+  - Parses FASTA into local dicts first (so a parse error leaves prior `sequences` and derived state intact), then atomically resets derived state (`self.invalid_sequences`, `self.high_similarity_pairs = []`, `self.identity_table = None`, `self.sequence_properties = None`, `self.model_info_by_model = None`, `self.model_info_by_orf = None`, `self._model_engine = None`; clears `orf_models` if present) and invalidates `self._ids_cache = None` (via `self.sequences = proteome_dict`).
 - **`filter_proteome(orfs_to_keep)`:**
   - Normalizes a bare `str` (`"P1"`) to `[orfs_to_keep]` so single-ORF filtering never iterates characters.
   - Assigns via `self.sequences = filtered_sequences` so `self._ids_cache` is invalidated immediately.
@@ -40,15 +40,16 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
   - Checks `similarity_threshold is not None and identity >= similarity_threshold` so `similarity_threshold=None` disables warnings while `similarity_threshold=0.0` is respected as an explicit numeric threshold (approved by Daniel).
 - **`summary() -> dict`:** Correct return annotation to `dict`.
 - **`search_pdb_sequence(sequence, protein_name="unknown", timeout=30, **kwargs)`:**
-  - Queries RCSB Search API v2 with `"return_type": "polymer_instance"` (official format: `"{pdb_code}.{chain_id}"`, e.g. `"4HHB.A"`).
+  - Queries RCSB Search API v2 with `"return_type": "polymer_entity"` (official format: `"{pdb_code}_{entity_id}"`, e.g. `"4HHB_1"`), which matches `moleculekit`'s `CIFread` `segid` keying (`label_entity_id → segid`).
   - Passes `timeout=timeout` to `requests.post(...)`.
-  - Parses `PDB_code` and `PDB_chain` by splitting on `"."` (falling back to `"_"` if `"."` is absent and `"_"` is present).
+  - Parses `PDB_code` and `PDB_chain` (entity ID, preserving column name for backward compatibility) by splitting on `"_"`.
 - **`align_sequences(seq1, seq2)`:**
   - Raises `ValueError` if `seq1` or `seq2` is empty.
   - Computes query `coverage` from `best_alignment.aligned[0]` (query intervals, NOT `aligned[1]` target intervals) divided by `len(seq1)` (`0.0 <= coverage <= 100.0`).
 - **`screen_proteome_against_pdb(score_cutoff=0.15, **kwargs)`:**
+  - Calls non-deprecated `mol.getSequence(dict_key="segid")` (empirically verified on real CIF: keys are entity IDs `"1"`, `"2"`, matching RCSB `polymer_entity`).
   - Skips appending empty `df_top` to `all_results` (so when all hits fall below `score_cutoff`, returns an empty `pd.DataFrame()` instead of raising `KeyError: 'alignment_score'`).
-  - If `chain_id` is absent from `mol.sequence()`, logs a warning and skips that hit cleanly (dropping unaligned rows rather than crashing).
+  - If `entity_id` is absent from `mol.getSequence(dict_key="segid")`, logs a warning and skips that hit cleanly (dropping unaligned rows rather than crashing).
 - **`describe_orf(...)`:**
   - In `[MODELS]`, formats numeric values with `:.3f` and prints `"N/A"` when a value is `None` or `NaN` (`pd.isna(val)`).
   - In `[SIMILARITY]`, when `identity_sel` is empty (e.g. 1-ORF proteome, `counts.sum() == 0`), prints a clean message (`"  (no other ORFs to compare)"`) instead of dividing by zero (`NaN` → `ValueError`).
@@ -70,8 +71,8 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
 - **`search(cif_path, databases, out_dir=".", mode="3diaa", protein_id=None, force=False) -> Path`:**
   - Validates `cif_path.exists()` (`FileNotFoundError`) and `databases` is a non-empty sequence of strings (`ValueError`).
   - Resolves `protein_id = protein_id if protein_id is not None else cif_path.stem` **before** any pLDDT filtering so the output filename is always `{protein_id}.tsv` (never `{stem}_filtered.tsv`).
-  - Exact cache check: `expected_tsv = out_dir / f"{protein_id}.tsv"`. Returns `expected_tsv` without submitting ONLY if `not force and expected_tsv.exists() and expected_tsv.stat().st_size > 0` (never `glob("/*tsv")`).
-  - When `self.plddt_threshold > 0`: loads with `moleculekit.Molecule`, builds a numpy boolean atom mask keeping every residue whose CA has `beta >= self.plddt_threshold`, raises `ValueError` if no residues pass the threshold, filters via `mol.filter(atom_mask)` (empirically verified), writes `{out_dir}/{protein_id}_filtered.pdb`, and submits that filtered structure.
+  - Exact cache check: `expected_tsv = out_dir / f"{protein_id}.tsv"`. Returns `expected_tsv` without submitting ONLY if `not force and expected_tsv.exists() and expected_tsv.stat().st_size > 0` (never `glob("/*tsv")`; documented trade-off: 0-byte TSVs from 0-hit results are re-submitted rather than cached).
+  - When `self.plddt_threshold > 0`: loads with `moleculekit.Molecule`, builds a numpy boolean atom mask keeping every residue whose CA has `beta >= self.plddt_threshold` (documented: non-protein residues lacking `CA` atoms are excluded), raises `ValueError` if no residues pass the threshold, filters via `mol.filter(atom_mask)` (empirically verified), writes `{out_dir}/{protein_id}_filtered.pdb`, and submits that filtered structure.
 - **`_submit(cif_content, databases, mode="3diaa") -> str`:**
   - Raises `RuntimeError` on non-200 HTTP, malformed JSON, or missing/empty `"id"` (never returns `None`).
 - **`_poll(ticket_id, poll_interval=None, timeout=None) -> None`:**
@@ -81,7 +82,7 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
   - Returns on `"COMPLETE"`; raises `RuntimeError` immediately on `"ERROR"`, `"UNKNOWN"`, or `"MAINTENANCE"`; continues polling on `"PENDING"`, `"RUNNING"`, `"RATELIMIT"`; raises `TimeoutError` when deadline expires.
 - **`_download(ticket_id, out_dir, protein_id) -> Path`:**
   - Uses context manager (`with self._requests.get(...) as resp:`), raises `RuntimeError` on non-200 HTTP.
-  - For `.tar.gz` archives: extracts `.tsv`/`.m8` members, strips trailing newlines cleanly before joining (`"\n".join(c.rstrip("\r\n") for c in chunks if c.strip()) + "\n"` if non-empty, or raises `RuntimeError` if the archive contains zero `.tsv`/`.m8` members).
+  - For `.tar.gz` archives: extracts `.tsv`/`.m8` members (catching `UnicodeDecodeError` per member and raising `RuntimeError`), strips trailing newlines cleanly before joining (`"\n".join(c.rstrip("\r\n") for c in chunks if c.strip()) + "\n"` if non-empty, or raises `RuntimeError` if the archive contains zero `.tsv`/`.m8` members).
   - On `tarfile.TarError` (plain TSV fallback): decodes UTF-8 catching `UnicodeDecodeError` and raising `RuntimeError`.
 
 ---

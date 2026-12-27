@@ -250,8 +250,24 @@ class ProteomeManager:
             logger.error(f"FASTA file not found: {fasta_file}")
             raise FileNotFoundError(f"FASTA file not found: {fasta_file}")
 
-        # Reset derived state before loading new proteome
-        self.invalid_sequences = {}
+        # Parse into local dicts first so a parse error leaves prior state intact
+        proteome_dict = {}
+        invalid_dict = {}
+        for protein in SeqIO.parse(fasta_file, "fasta"):
+            short_id = protein.id.split('|')[0]
+
+            if not self._check_sequence_validity(protein.seq):
+                msg = f"Invalid amino acids in {short_id}. Sequence skipped."
+                logger.warning(msg)
+                invalid_dict[short_id] = str(protein.seq)
+                continue
+
+            if short_id in proteome_dict:
+                logger.warning(f"Duplicate protein ID '{short_id}' found. Overwriting previous entry.")
+            proteome_dict[short_id] = str(protein.seq)
+
+        # Reset derived state atomically only after parsing succeeds
+        self.invalid_sequences = invalid_dict
         self.high_similarity_pairs = []
         self.identity_table = None
         self.sequence_properties = None
@@ -260,20 +276,6 @@ class ProteomeManager:
         self._model_engine = None
         if hasattr(self, "orf_models"):
             self.orf_models = {}
-
-        proteome_dict = {}
-        for protein in SeqIO.parse(fasta_file, "fasta"):
-            short_id = protein.id.split('|')[0]
-
-            if not self._check_sequence_validity(protein.seq):
-                msg = f"Invalid amino acids in {short_id}. Sequence skipped."
-                logger.warning(msg)
-                self.invalid_sequences[short_id] = str(protein.seq)
-                continue
-
-            if short_id in proteome_dict:
-                logger.warning(f"Duplicate protein ID '{short_id}' found. Overwriting previous entry.")
-            proteome_dict[short_id] = str(protein.seq)
 
         self.sequences = proteome_dict
         self._file_path = fasta_file
@@ -452,18 +454,18 @@ class ProteomeManager:
             valid_indices = []
             for index, row in df_top.iterrows():
                 pdb_id = row['PDB_code']
-                chain_id = row['PDB_chain']
+                entity_id = row['PDB_chain']  # RCSB polymer_entity ID; matches moleculekit segid
                 mol = Molecule(pdb_id)
-                chain_seqs = mol.sequence()
-                if chain_id not in chain_seqs:
+                entity_seqs = mol.getSequence(dict_key="segid")
+                if entity_id not in entity_seqs:
                     logger.warning(
-                        "Chain '%s' not found in PDB '%s' for protein '%s'; skipping hit.",
-                        chain_id,
+                        "Entity/segid '%s' not found in PDB '%s' for protein '%s'; skipping hit.",
+                        entity_id,
                         pdb_id,
                         protein_id,
                     )
                     continue
-                chain_seq = chain_seqs[chain_id]
+                chain_seq = entity_seqs[entity_id]
                 align_info = ProteomeManager.align_sequences(sequence, chain_seq)
                 df_top.at[index, 'alignment_score'] = align_info['score']
                 df_top.at[index, 'coverage'] = align_info['coverage']
@@ -518,7 +520,9 @@ class ProteomeManager:
         evalue_cutoff = kwargs.get("evalue_cutoff", 1.0)
         identity_cutoff = kwargs.get("identity_cutoff", 0.1)
 
-        # Build the Search Query JSON (polymer_instance returns "{pdb_id}.{asym_id}", e.g. "4HHB.A")
+        # Build the Search Query JSON
+        # polymer_entity returns "{pdb_id}_{entity_id}" (e.g. "4HHB_1"), which matches
+        # moleculekit CIFread segid keys returned by Molecule.getSequence(dict_key="segid").
         query_payload = {
             "query": {
                 "type": "terminal",
@@ -534,7 +538,7 @@ class ProteomeManager:
                 "return_all_hits": True,
                 "scoring_strategy": "sequence"
             },
-            "return_type": "polymer_instance"
+            "return_type": "polymer_entity"
         }
 
         try:
@@ -545,23 +549,21 @@ class ProteomeManager:
             logger.error(f"PDB Search failed: {e}")
             return pd.DataFrame()
 
-        # Parse the results into rows
+        # Parse the results into rows (PDB_chain column stores the RCSB polymer_entity ID)
         rows = []
         if "result_set" in search_results:
             for hit in search_results["result_set"]:
-                pdb_id_instance = hit["identifier"]  # Official format: 4HHB.A (fallback: 4HHB_A)
-                if "." in pdb_id_instance:
-                    pdb_code, pdb_chain = pdb_id_instance.split(".", 1)
-                elif "_" in pdb_id_instance:
-                    pdb_code, pdb_chain = pdb_id_instance.split("_", 1)
+                pdb_id_entity = hit["identifier"]  # Official polymer_entity format: 4HHB_1
+                if "_" in pdb_id_entity:
+                    pdb_code, pdb_entity = pdb_id_entity.split("_", 1)
                 else:
-                    pdb_code, pdb_chain = "", ""
+                    pdb_code, pdb_entity = "", ""
 
                 rows.append({
                     "protein_name": protein_name,
-                    "PDB_ID": pdb_id_instance,
+                    "PDB_ID": pdb_id_entity,
                     "PDB_code": pdb_code,
-                    "PDB_chain": pdb_chain,
+                    "PDB_chain": pdb_entity,
                     "score": hit.get("score"),
                 })
 

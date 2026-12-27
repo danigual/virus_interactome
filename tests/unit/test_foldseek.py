@@ -705,3 +705,15 @@ class TestFoldseekDownload:
 
         resp.__enter__.assert_called_once()
         resp.__exit__.assert_called_once()
+
+    def test_targz_with_non_utf8_member_raises_runtime_error(self, tmp_path):
+        archive = _make_targz({"alis_pdb100.m8": b"\xff\xfe\x80\x81invalid-utf8"})
+        resp = _make_cm_response(status_code=200, content=archive)
+
+        client = self._client()
+        with patch.object(client._requests, "get", return_value=resp):
+            with pytest.raises(RuntimeError, match="UTF-8"):
+                client._download("ticket_bad_member", tmp_path, "prot5")
+
+        resp.__enter__.assert_called_once()
+        resp.__exit__.assert_called_once()

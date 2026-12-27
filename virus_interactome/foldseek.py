@@ -100,7 +100,16 @@ class FoldseekClient:
             Defaults to the original ``cif_path`` stem.
         force : bool, optional
             If ``True``, bypass an existing cached ``{protein_id}.tsv`` and
-            re-submit. Defaults to ``False``.
+            re-submit. Note: 0-byte TSV files (e.g. from zero-hit or truncated
+            downloads) are never treated as valid cache and will be re-submitted.
+            Defaults to ``False``.
+
+        Notes
+        -----
+        When ``self.plddt_threshold > 0``, filtering selects residues based on
+        atoms named ``"CA"``; non-protein residues lacking a ``CA`` atom (such as
+        nucleic acids or ligands in AF3/Boltz CIFs) are excluded before Foldseek
+        submission.
 
         Returns
         -------
@@ -315,7 +324,13 @@ class FoldseekClient:
                         matched_members += 1
                         f = tar.extractfile(member)
                         if f is not None:
-                            tsv_chunks.append(f.read().decode("utf-8"))
+                            try:
+                                tsv_chunks.append(f.read().decode("utf-8"))
+                            except UnicodeDecodeError as exc:
+                                raise RuntimeError(
+                                    f"Failed to decode archive member '{member.name}' "
+                                    f"for '{protein_id}' as UTF-8: {exc}"
+                                ) from exc
                 if matched_members == 0:
                     raise RuntimeError(
                         f"Foldseek archive for '{protein_id}' contained no .tsv or .m8 files."
