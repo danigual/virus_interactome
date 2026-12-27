@@ -175,7 +175,6 @@ def build_reviewer_command(
         ]
         for directory in add_dirs:
             cmd.extend(["--add-dir", str(directory)])
-        cmd.extend(["--", prompt])
         return cmd
     raise ValueError(
         f"Unsupported or unverified reviewer CLI: {reviewer!r} "
@@ -217,6 +216,7 @@ def run_reviewer(
     try:
         proc = subprocess.run(
             cmd,
+            input=prompt,
             cwd=cwd,
             capture_output=True,
             text=True,

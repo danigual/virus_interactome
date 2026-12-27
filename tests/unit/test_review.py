@@ -303,7 +303,8 @@ def test_build_reviewer_command_claude_readonly_flags(tmp_path: Path) -> None:
 
     assert cmd[0] == "/home/daniel/.local/bin/claude"
     assert "-p" in cmd
-    assert prompt in cmd
+    # Prompt is delivered via stdin (avoids Linux MAX_ARG_STRLEN E2BIG on large diffs)
+    assert prompt not in cmd
 
     def flag_value(flag: str) -> str:
         idx = cmd.index(flag)
@@ -339,7 +340,7 @@ def test_build_reviewer_command_claude_readonly_flags(tmp_path: Path) -> None:
         cmd[i + 1] for i, token in enumerate(cmd) if token == "--add-dir"
     ]
     assert add_dir_values == [str(add_dir_1), str(add_dir_2)]
-    assert cmd[-2:] == ["--", prompt]
+    assert "--" not in cmd
 
 
 def test_build_reviewer_command_unsupported_raises(tmp_path: Path) -> None:
@@ -389,6 +390,7 @@ def test_run_reviewer_parses_claude_json(
 
     assert body == "No issues found.\n\nVERDICT: OK\n"
     assert model == "claude-sonnet-5-5"
+    assert captured["kwargs"]["input"] == "Review prompt"
     assert captured["kwargs"]["cwd"] == vault_dir
     assert captured["kwargs"]["timeout"] == 120
     assert "--tools" in captured["cmd"]
