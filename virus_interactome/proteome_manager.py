@@ -15,7 +15,6 @@ from .model import Engine, Model
 
 
 logger = logging.getLogger(__name__)
-logging.basicConfig(level=logging.INFO)
 
 VALID_AMINO_ACIDS = set("ACDEFGHIKLMNPQRSTVWY")
 
@@ -70,7 +69,8 @@ class ProteomeManager:
 
     @staticmethod
     def _check_sequence_validity(seq: str) -> bool:
-        return all(residue in VALID_AMINO_ACIDS for residue in seq)
+        seq_str = str(seq)
+        return bool(seq_str) and all(residue in VALID_AMINO_ACIDS for residue in seq_str)
     
     @property
     def file_path(self) -> Optional[str]:
@@ -206,7 +206,7 @@ class ProteomeManager:
         with open(inputpath, "r") as inf, open(outputpath, "w") as outf:
             for line in inf:
                 if line.startswith(">"):
-                    header = line[1:].rstrip("\n")
+                    header = line[1:].rstrip("\r\n")
                     new_id = parser(header)
                     if not new_id:
                         raise ValueError(
@@ -250,6 +250,17 @@ class ProteomeManager:
             logger.error(f"FASTA file not found: {fasta_file}")
             raise FileNotFoundError(f"FASTA file not found: {fasta_file}")
 
+        # Reset derived state before loading new proteome
+        self.invalid_sequences = {}
+        self.high_similarity_pairs = []
+        self.identity_table = None
+        self.sequence_properties = None
+        self.model_info_by_model = None
+        self.model_info_by_orf = None
+        self._model_engine = None
+        if hasattr(self, "orf_models"):
+            self.orf_models = {}
+
         proteome_dict = {}
         for protein in SeqIO.parse(fasta_file, "fasta"):
             short_id = protein.id.split('|')[0]
@@ -264,17 +275,9 @@ class ProteomeManager:
                 logger.warning(f"Duplicate protein ID '{short_id}' found. Overwriting previous entry.")
             proteome_dict[short_id] = str(protein.seq)
 
-        self._sequences = proteome_dict
+        self.sequences = proteome_dict
         self._file_path = fasta_file
         logger.info(f"Proteome loaded successfully with {len(proteome_dict)} proteins.")
-
-        # if self._sequences:
-        #     logger.info("Computing sequence identity matrix...")
-        #     self.compute_identity_matrix(n_jobs=10, similarity_threshold=0.95)
-        # self.identity_matrix = similarity_matrix
-        # self.identity_table = similarity_data
-        # logger.info(f"Proteome loaded successfully with {len(proteome_dict)} proteins.")
-        # self.sequence_properties = self.compute_properties()
         return proteome_dict
     
     def compute_identity(self, n_jobs: int = 4,  similarity_threshold: float = 0.95) -> pd.DataFrame:
@@ -289,10 +292,10 @@ class ProteomeManager:
         if not self._sequences:
             raise ValueError("Proteome is empty. Load a proteome first.")
 
+        self.high_similarity_pairs = []
         labels = list(self._sequences.keys())
         sequences = list(self._sequences.values())
         n = len(sequences)
-        # matrix = np.eye(n)  # Initialize with 1.0 on diagonal
         df_similarity = []
 
         # Prepare unique pairs
@@ -301,12 +304,9 @@ class ProteomeManager:
         # Parallel execution
         with ProcessPoolExecutor(max_workers=n_jobs) as executor:
             for i, j, identity in tqdm(executor.map(self._compute_identity, pairs), total=len(pairs), desc="Computing identities"):
-                # matrix[i][j] = identity
-                # matrix[j][i] = identity
-
                 df_similarity.append([labels[i], labels[j], identity])
 
-                if similarity_threshold and identity >= similarity_threshold:
+                if similarity_threshold is not None and identity >= similarity_threshold:
                     msg = f"High similarity detected between {labels[i]} and {labels[j]}: {identity:.2f}"
                     logger.warning(msg)
                     self.high_similarity_pairs.append((labels[i], labels[j], identity))
@@ -377,7 +377,7 @@ class ProteomeManager:
     # -------------------------
     # 2. Export
     # -------------------------
-    def summary(self) -> None:
+    def summary(self) -> dict:
         """
         Generate a summary of the proteome information.
 
@@ -446,21 +446,34 @@ class ProteomeManager:
             # 2. Limit to Top N hits to avoid downloading hundreds of PDBs per query
             df_top = df_hits.loc[df_hits.score >= score_cutoff, :].reset_index(drop=True)
             logger.info(f"Found {len(df_top)} hits above score {score_cutoff} for protein {protein_id}.")
-            # df_top = df_top.head(5) # Limit to top 5 hits. Just for testing
+            if df_top.empty:
+                continue
 
+            valid_indices = []
             for index, row in df_top.iterrows():
                 pdb_id = row['PDB_code']
                 chain_id = row['PDB_chain']
                 mol = Molecule(pdb_id)
-                chain_seq = mol.sequence()[chain_id]
+                chain_seqs = mol.sequence()
+                if chain_id not in chain_seqs:
+                    logger.warning(
+                        "Chain '%s' not found in PDB '%s' for protein '%s'; skipping hit.",
+                        chain_id,
+                        pdb_id,
+                        protein_id,
+                    )
+                    continue
+                chain_seq = chain_seqs[chain_id]
                 align_info = ProteomeManager.align_sequences(sequence, chain_seq)
                 df_top.at[index, 'alignment_score'] = align_info['score']
                 df_top.at[index, 'coverage'] = align_info['coverage']
                 df_top.at[index, 'identity'] = align_info['identity']
                 df_top.at[index, 'gaps'] = align_info['gaps']
-            
-            # 3. Store result
-            all_results.append(df_top)
+                valid_indices.append(index)
+
+            # 3. Store only aligned hits
+            if valid_indices:
+                all_results.append(df_top.loc[valid_indices].reset_index(drop=True))
             
         if not all_results:
             logger.warning("No PDB matches found for any sequence.")
@@ -476,7 +489,12 @@ class ProteomeManager:
         return master_df
     
     @staticmethod
-    def search_pdb_sequence(sequence: str, protein_name: str = "unknown", **kwargs) -> pd.DataFrame:
+    def search_pdb_sequence(
+        sequence: str,
+        protein_name: str = "unknown",
+        timeout: int = 30,
+        **kwargs,
+    ) -> pd.DataFrame:
         """
         Performs a sequence search against the PDB and returns a detailed DataFrame.
         
@@ -486,6 +504,8 @@ class ProteomeManager:
             The amino acid sequence to search.
         protein_name : str
             Identifier for the input protein (used in the resulting dataframe).
+        timeout : int, optional
+            HTTP request timeout in seconds (default 30).
         **kwargs : 
             evalue_cutoff (float), identity_cutoff (float).
         """
@@ -498,7 +518,7 @@ class ProteomeManager:
         evalue_cutoff = kwargs.get("evalue_cutoff", 1.0)
         identity_cutoff = kwargs.get("identity_cutoff", 0.1)
 
-        # Build the Search Query JSON
+        # Build the Search Query JSON (polymer_instance returns "{pdb_id}.{asym_id}", e.g. "4HHB.A")
         query_payload = {
             "query": {
                 "type": "terminal",
@@ -514,31 +534,34 @@ class ProteomeManager:
                 "return_all_hits": True,
                 "scoring_strategy": "sequence"
             },
-            "return_type": "polymer_entity"
+            "return_type": "polymer_instance"
         }
 
         try:
-            response = requests.post(search_url, json=query_payload)
+            response = requests.post(search_url, json=query_payload, timeout=timeout)
             response.raise_for_status()
             search_results = response.json()
         except Exception as e:
-            logging.error(f"PDB Search failed: {e}")
+            logger.error(f"PDB Search failed: {e}")
             return pd.DataFrame()
 
         # Parse the results into rows
         rows = []
         if "result_set" in search_results:
             for hit in search_results["result_set"]:
-               
+                pdb_id_instance = hit["identifier"]  # Official format: 4HHB.A (fallback: 4HHB_A)
+                if "." in pdb_id_instance:
+                    pdb_code, pdb_chain = pdb_id_instance.split(".", 1)
+                elif "_" in pdb_id_instance:
+                    pdb_code, pdb_chain = pdb_id_instance.split("_", 1)
+                else:
+                    pdb_code, pdb_chain = "", ""
 
-                # Extracting requested fields
-                pdb_id_entity = hit["identifier"] # Format: 4HHB_1
-                
                 rows.append({
                     "protein_name": protein_name,
-                    "PDB_ID": pdb_id_entity,
-                    "PDB_code": pdb_id_entity.split('_')[0] if '_' in pdb_id_entity else '',
-                    "PDB_chain": pdb_id_entity.split('_')[1] if '_' in pdb_id_entity else '',
+                    "PDB_ID": pdb_id_instance,
+                    "PDB_code": pdb_code,
+                    "PDB_chain": pdb_chain,
                     "score": hit.get("score"),
                 })
 
@@ -549,8 +572,10 @@ class ProteomeManager:
     @staticmethod 
     def align_sequences(seq1, seq2):
         from Bio import Align
+        if not seq1 or not seq2:
+            raise ValueError("Input sequences for align_sequences must be non-empty.")
+
         aligner = Align.PairwiseAligner(scoring="blastp")
-        # aligner.mode = 'local'  # Use 'global' or 'local'
 
         alignments = aligner.align(seq1, seq2)
         best_alignment = alignments[0]
@@ -563,11 +588,9 @@ class ProteomeManager:
         length = best_alignment.length
         identity = (matches / length) * 100 if length > 0 else 0
 
-        # 2. Query Coverage
-        # Check how much of the original query length is involved in the alignment
+        # 2. Query Coverage (aligned[0] = query intervals in seq1)
         query_len = len(seq1)
-        # We sum the lengths of the aligned segments in the query
-        query_covered_bases = sum(end - start for start, end in best_alignment.aligned[1])
+        query_covered_bases = sum(end - start for start, end in best_alignment.aligned[0])
         coverage = (query_covered_bases / query_len) * 100
 
         # 3. Gaps
@@ -651,7 +674,9 @@ class ProteomeManager:
                 print(f"  N models    : {n_models}")
                 for col in ["pTM", "mean_plddt", "mean_pae", "ptm", "iptm"]:
                     if col in row.index:
-                        print(f"  {col:<12}: {row[col]:.3f}")
+                        val = row[col]
+                        formatted = "N/A" if pd.isna(val) else f"{val:.3f}"
+                        print(f"  {col:<12}: {formatted}")
             else:
                 print("  No model data. Run load_model_info() first.")
 
@@ -660,32 +685,31 @@ class ProteomeManager:
 
             if self.identity_table is None:
                 self.compute_identity()
-                # print("  Not computed. Run compute_identity_matrix() first.")
             identity_sel = self.identity_table[
                 (self.identity_table["ORF1"] == orf_id) | (self.identity_table["ORF2"] == orf_id)
             ].sort_values(by="Identity", ascending=False)
-            print("TOP 5 similar ORFs:\n")
-            print(identity_sel.head(5).to_string(index=False))
 
-            print("\nIdentity distribution:\n")
+            if identity_sel.empty:
+                print("  (no other ORFs to compare)")
+            else:
+                print("TOP 5 similar ORFs:\n")
+                print(identity_sel.head(5).to_string(index=False))
 
-            bins = np.arange(0, 1.1, 0.1)
+                print("\nIdentity distribution:\n")
 
-            counts, _ = np.histogram(identity_sel.Identity, bins=bins)
-
-            percentages = counts / counts.sum() * 100
-
-            
-            STAR_SCALE = 5.0  # 1 star per 1%
-
-            lines = []
-            for i, p in enumerate(percentages):
-                stars = "*" * int(round(p / STAR_SCALE))
-                lines.append(f"{bins[i]:.1f}–{bins[i+1]:.1f}: {p:6.2f}%  {stars}")
-
-            summary = "\n".join(lines)
-
-            print(summary)
+                bins = np.arange(0, 1.1, 0.1)
+                counts, _ = np.histogram(identity_sel.Identity, bins=bins)
+                total_counts = counts.sum()
+                if total_counts == 0:
+                    print("  (no other ORFs to compare)")
+                else:
+                    percentages = counts / total_counts * 100
+                    STAR_SCALE = 5.0  # 1 star per 5%
+                    lines = []
+                    for i, p in enumerate(percentages):
+                        stars = "*" * int(round(p / STAR_SCALE))
+                        lines.append(f"{bins[i]:.1f}–{bins[i+1]:.1f}: {p:6.2f}%  {stars}")
+                    print("\n".join(lines))
 
             # ── PPIs ──────────────────────────────────────────────────
             if interactome_df is not None:
@@ -719,9 +743,10 @@ class ProteomeManager:
                     cols = [c for c in ["rank", "target", "fident", "alnlen", "evalue", "bits"] if c in fs_rows.columns]
                     print(fs_rows[cols].to_string(index=False))
 
-    def _load_model_info_monomer(self, model_path: str, engine: str) -> pd.DataFrame:
+    @staticmethod
+    def _load_model_info_monomer(model_path: str, engine: str | Engine) -> pd.Series:
         """
-        Load and parse model information from AlphaFold/Boltz output directories.
+        Load and parse model information from AlphaFold/Boltz/ColabFold output directories.
         """
         model = Model(model_path, engine=engine)
         return model.summary()
@@ -731,14 +756,14 @@ class ProteomeManager:
         Load and parse model information from AlphaFold/Boltz/ColabFold output directories.
 
         Only processes ORFs that have both a sequence in ``self._sequences`` and at least one
-        model file on disk.  ORFs missing either are skipped with a warning.  If no proteome
-        has been loaded, all found model files are processed.
+        model file on disk. ORFs missing model files are skipped with a warning. If no proteome
+        has been loaded (``self.ids`` is empty), returns an empty DataFrame with a warning.
 
         Parameters
         ----------
         model_dir : str
             Root directory containing one sub-folder per ORF, each holding model files.
-        engine : str
+        engine : str or Engine
             One of ``"AF3"``, ``"Boltz"``, or ``"ColabFold"`` (case-insensitive).
 
         Returns
@@ -746,7 +771,6 @@ class ProteomeManager:
         pd.DataFrame
             Per-model summary rows.
         """
-        from glob import glob
         engine = Engine(engine.lower()) if isinstance(engine, str) else engine
 
         if engine == Engine.AF3 or engine == Engine.BOLTZ:
@@ -754,10 +778,24 @@ class ProteomeManager:
         elif engine == Engine.COLABFOLD:
             file_ext = "pdb"
 
+        base_dir = Path(model_dir)
         all_model_data = {}
         all_models = []
         for seq_id in self.ids:
-            seq_id_models = glob(f"{model_dir}/{seq_id}/*.{file_ext}")
+            seq_dir = base_dir / seq_id
+            if seq_dir.is_dir():
+                if engine == Engine.COLABFOLD:
+                    found = sorted(seq_dir.glob("*_unrelaxed_rank_*.pdb"))
+                    if not found:
+                        found = sorted(seq_dir.glob("*_relaxed_rank_*.pdb"))
+                    if not found:
+                        found = sorted(seq_dir.glob("*.pdb"))
+                else:
+                    found = sorted(seq_dir.glob(f"*.{file_ext}"))
+                seq_id_models = [str(p) for p in found]
+            else:
+                seq_id_models = []
+
             if len(seq_id_models) == 0:
                 logger.warning(f"ORF '{seq_id}': no model files found in '{model_dir}' matching '*{seq_id}*/*.{file_ext}'.")
             all_model_data[seq_id] = seq_id_models
@@ -776,7 +814,12 @@ class ProteomeManager:
                 model_df.append(res)
 
         df = pd.DataFrame(model_df)
-        grouped_df = df.drop(["model_num", "path", "engine"], axis=1, errors="ignore").groupby("id").mean().reset_index()
+        grouped_df = (
+            df.drop(["model_num", "path", "engine"], axis=1, errors="ignore")
+            .groupby("id")
+            .mean(numeric_only=True)
+            .reset_index()
+        )
         self.model_info_by_model = df.sort_values(by="id").reset_index(drop=True)
         self.model_info_by_orf = grouped_df.sort_values(by="id").reset_index(drop=True)
         self._model_engine = engine
@@ -785,7 +828,7 @@ class ProteomeManager:
     def view(self, orf_id: str, mode: str = "plddt") -> None:
         """
         Visualize all models for a given ORF in ChimeraX.
-        Models are opened as separate structures and arranged in a grid.
+        Models are opened as separate structures and aligned when > 1 model exists.
 
         Parameters
         ----------
@@ -806,9 +849,8 @@ class ProteomeManager:
         if not model_paths:
             raise ValueError(f"orf_models['{orf_id}'] is empty.")
 
-        lines = []
-        for i, path in enumerate(sorted(model_paths), start=1):
-            lines.append(f"open {path}")
+        sorted_paths = sorted(model_paths)
+        lines = [f'open "{path}"' for path in sorted_paths]
 
         # color all opened models
         if mode == "plddt":
@@ -818,46 +860,96 @@ class ProteomeManager:
         elif mode == "rainbow":
             lines.append("rainbow")
 
-        lines.append(f"mm #2-{len(model_paths)} to #1")
-        mod = Model(model_paths[0], engine=self._model_engine)
-        lines += [f"alphafold pae #1 file {mod._extra_files['scores']} palette paegreen"]
-        lines.append("view")
+        if len(sorted_paths) > 1:
+            lines.append(f"mm #2-{len(sorted_paths)} to #1")
 
+        engine_val = (
+            self._model_engine.value
+            if isinstance(self._model_engine, Engine)
+            else str(self._model_engine or "").lower()
+        )
+        if engine_val in ("af3", "colabfold"):
+            mod = Model(sorted_paths[0], engine=self._model_engine)
+            scores_file = mod._extra_files.get("scores")
+            if scores_file:
+                lines.append(f'alphafold pae #1 file "{scores_file}" palette paegreen')
+
+        lines.append("view")
         script = "\n".join(lines)
 
-        # write to a temp file so we don't pollute the working directory
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".cxc", delete=False
         ) as tmp:
             tmp.write(script)
             tmp_path = tmp.name
 
-        logger.info(f"Launching ChimeraX for {len(model_paths)} models of '{orf_id}'")
-        subprocess.run(["chimerax", tmp_path])
+        logger.info(f"Launching ChimeraX for {len(sorted_paths)} models of '{orf_id}'")
+        try:
+            subprocess.run(["chimerax", tmp_path])
+        finally:
+            Path(tmp_path).unlink(missing_ok=True)
 
     def filter_proteome(self, orfs_to_keep: list[str] | str) -> None:
         """
-        Filter the proteome to only include specified ORFs.
+        Filter the proteome in place to only include specified ORFs and subset
+        any derived data (identity_table, model_info, orf_models, properties).
 
         Parameters
         ----------
-        orfs_to_keep : list[str]
-            List of ORF IDs to retain in the proteome.  All others will be removed.
+        orfs_to_keep : list[str] or str
+            ORF ID or list of ORF IDs to retain in the proteome.
         """
         if not self._sequences:
             logger.warning("Proteome is empty. Nothing to filter.")
             return
-        
-        missing_orfs = [orf for orf in orfs_to_keep if orf not in self._sequences]
+
+        if isinstance(orfs_to_keep, str):
+            keep_list = [orfs_to_keep]
+        else:
+            keep_list = list(orfs_to_keep)
+
+        keep_set = set(keep_list)
+        missing_orfs = [orf for orf in keep_list if orf not in self._sequences]
         if missing_orfs:
             logger.warning(f"The following ORFs were not found in the proteome and will be skipped: {missing_orfs}")
 
-        filtered_sequences = {orf: seq for orf, seq in self._sequences.items() if orf in orfs_to_keep}
+        filtered_sequences = {orf: seq for orf, seq in self._sequences.items() if orf in keep_set}
         
         if not filtered_sequences:
             logger.warning("No valid ORFs found to keep. Proteome will be empty.")
-        
-        self._sequences = filtered_sequences
+
+        self.sequences = filtered_sequences
+        selected = set(filtered_sequences.keys())
+
+        if self.identity_table is not None:
+            mask = (
+                self.identity_table["ORF1"].isin(selected)
+                & self.identity_table["ORF2"].isin(selected)
+            )
+            self.identity_table = self.identity_table[mask].reset_index(drop=True)
+            self.high_similarity_pairs = [
+                (o1, o2, i)
+                for o1, o2, i in self.high_similarity_pairs
+                if o1 in selected and o2 in selected
+            ]
+
+        if self.model_info_by_orf is not None:
+            self.model_info_by_orf = self.model_info_by_orf[
+                self.model_info_by_orf["id"].isin(selected)
+            ].reset_index(drop=True)
+
+        if self.model_info_by_model is not None:
+            self.model_info_by_model = self.model_info_by_model[
+                self.model_info_by_model["id"].isin(selected)
+            ].reset_index(drop=True)
+
+        if hasattr(self, "orf_models"):
+            self.orf_models = {k: v for k, v in self.orf_models.items() if k in selected}
+
+        if self.sequence_properties is not None:
+            self.sequence_properties = self.sequence_properties[
+                self.sequence_properties.index.isin(selected)
+            ]
 
     def save(self, path: str) -> None:
         """

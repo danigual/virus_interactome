@@ -993,3 +993,642 @@ class TestFilterWithDerivedData:
         pm = self._make_pm()
         result = pm.filter(ids=["A"])
         assert result.invalid_sequences == {"X": "bad"}
+
+
+# =============================================================================
+# Block 4B-1 Contract tests
+# =============================================================================
+
+def test_no_module_level_logging_basic_config():
+    """Importing proteome_manager must not call logging.basicConfig."""
+    import ast
+    import inspect
+    import virus_interactome.proteome_manager as pm_mod
+
+    tree = ast.parse(inspect.getsource(pm_mod))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            func = node.func
+            name = (
+                func.attr if isinstance(func, ast.Attribute)
+                else func.id if isinstance(func, ast.Name)
+                else None
+            )
+            assert name != "basicConfig", (
+                "proteome_manager must not call logging.basicConfig"
+            )
+
+
+def test_check_sequence_validity_rejects_empty_string():
+    assert ProteomeManager._check_sequence_validity("") is False
+
+
+def test_load_proteome_rejects_empty_fasta_sequence(tmp_path, caplog):
+    fasta = tmp_path / "empty_seq.fasta"
+    fasta.write_text(">EmptyProt\n\n>ValidProt\nMKTAY\n")
+
+    caplog.set_level(logging.WARNING)
+    pm = ProteomeManager()
+    pm.load_proteome(str(fasta))
+
+    assert "EmptyProt" not in pm.sequences
+    assert "EmptyProt" in pm.invalid_sequences
+    assert pm.sequences == {"ValidProt": "MKTAY"}
+
+
+def test_normalize_fasta_headers_strips_crlf(tmp_path):
+    infile = tmp_path / "crlf.fasta"
+    outfile = tmp_path / "clean.fasta"
+    infile.write_bytes(
+        b">lcl|NC_001.1 [protein=Hexon] [gene=HEX]\r\nMKTAY\r\n"
+        b">MyProt description\r\nGVALS\r\n"
+    )
+
+    ProteomeManager.normalize_fasta_headers(str(infile), str(outfile))
+
+    raw_lines = outfile.read_bytes().split(b"\n")
+    header_lines = [line for line in raw_lines if line.startswith(b">")]
+    assert len(header_lines) == 2
+    for hdr in header_lines:
+        assert b"\r" not in hdr
+
+
+def test_load_proteome_none_leaves_existing_state_unchanged(tmp_path):
+    fasta = tmp_path / "f.fasta"
+    fasta.write_text(">P1\nMKTAY\n")
+    pm = ProteomeManager(str(fasta))
+    assert pm.ids == ("P1",)
+
+    result = pm.load_proteome(None)
+    assert result is None
+    assert pm.ids == ("P1",)
+    assert pm.sequences == {"P1": "MKTAY"}
+
+
+def test_load_proteome_invalidates_ids_cache_and_resets_derived_state(tmp_path):
+    fasta1 = tmp_path / "f1.fasta"
+    fasta1.write_text(">P1\nMKTAY\n>P2\nGVALS\n")
+    fasta2 = tmp_path / "f2.fasta"
+    fasta2.write_text(">P3\nLLKSD\n")
+
+    pm = ProteomeManager(str(fasta1))
+    # Populate ids cache BEFORE reloading
+    assert pm.ids == ("P1", "P2")
+
+    # Populate all derived state
+    pm.invalid_sequences = {"BAD": "ZZZ"}
+    pm.high_similarity_pairs = [("P1", "P2", 0.99)]
+    pm.identity_table = pd.DataFrame({"ORF1": ["P1"], "ORF2": ["P2"], "Identity": [0.99]})
+    pm.sequence_properties = pd.DataFrame({"length": [5, 5]}, index=["P1", "P2"])
+    pm.model_info_by_model = pd.DataFrame({"id": ["P1"], "ptm": [0.8]})
+    pm.model_info_by_orf = pd.DataFrame({"id": ["P1"], "ptm": [0.8]})
+    pm._model_engine = "af3"
+    pm.orf_models = {"P1": ["p1.cif"]}
+
+    pm.load_proteome(str(fasta2))
+
+    assert pm.ids == ("P3",)
+    assert pm.invalid_sequences == {}
+    assert pm.high_similarity_pairs == []
+    assert pm.identity_table is None
+    assert pm.sequence_properties is None
+    assert pm.model_info_by_model is None
+    assert pm.model_info_by_orf is None
+    assert pm._model_engine is None
+    assert not getattr(pm, "orf_models", None)
+
+
+class TestFilterProteomeContract:
+    def test_invalidates_ids_cache(self):
+        pm = ProteomeManager()
+        pm.sequences = {"A": "MKTAY", "B": "GVALSK", "C": "LLKSD"}
+        assert pm.ids == ("A", "B", "C")  # warm cache before filtering
+
+        pm.filter_proteome(["A", "C"])
+        assert pm.ids == ("A", "C")
+
+    def test_single_string_does_not_iterate_characters(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY", "P": "GVALSK", "1": "LLKSD"}
+        assert pm.ids == ("P1", "P", "1")  # warm cache
+
+        pm.filter_proteome("P1")
+        assert pm.ids == ("P1",)
+        assert list(pm.sequences.keys()) == ["P1"]
+
+    def test_subsets_all_derived_state(self):
+        pm = ProteomeManager()
+        pm.sequences = {"A": "MKTAY", "B": "GVALSK", "CCC": "LLKSDGQVLKAV"}
+        pm.identity_table = pd.DataFrame({
+            "ORF1": ["A", "A", "B"],
+            "ORF2": ["B", "CCC", "CCC"],
+            "Identity": [0.5, 0.3, 0.6],
+        })
+        pm.high_similarity_pairs = [("A", "B", 0.5), ("B", "CCC", 0.6)]
+        pm.model_info_by_orf = pd.DataFrame({"id": ["A", "B", "CCC"], "ptm": [0.7, 0.8, 0.6]})
+        pm.model_info_by_model = pd.DataFrame({
+            "id": ["A", "A", "B", "CCC"],
+            "ptm": [0.7, 0.71, 0.8, 0.6],
+        })
+        pm.orf_models = {"A": ["a1.cif"], "B": ["b1.cif"], "CCC": ["c1.cif"]}
+        pm.sequence_properties = pd.DataFrame({"mw": [500, 600, 1200]}, index=["A", "B", "CCC"])
+
+        pm.filter_proteome(["A", "B"])
+
+        assert pm.ids == ("A", "B")
+        assert set(pm.identity_table["ORF1"]) | set(pm.identity_table["ORF2"]) <= {"A", "B"}
+        assert len(pm.identity_table) == 1
+        assert pm.high_similarity_pairs == [("A", "B", 0.5)]
+        assert list(pm.model_info_by_orf["id"]) == ["A", "B"]
+        assert set(pm.model_info_by_model["id"]) == {"A", "B"}
+        assert set(pm.orf_models.keys()) == {"A", "B"}
+        assert list(pm.sequence_properties.index) == ["A", "B"]
+
+
+def test_compute_identity_resets_high_similarity_pairs():
+    pm = ProteomeManager()
+    pm.sequences = {"P1": "AAAA", "P2": "AAAT"}
+
+    pm.compute_identity(n_jobs=1, similarity_threshold=0.5)
+    assert len(pm.high_similarity_pairs) == 1
+
+    # Second call must reset rather than accumulate
+    pm.compute_identity(n_jobs=1, similarity_threshold=0.5)
+    assert len(pm.high_similarity_pairs) == 1
+
+    # Higher threshold clears previously recorded pairs
+    pm.compute_identity(n_jobs=1, similarity_threshold=0.99)
+    assert pm.high_similarity_pairs == []
+
+
+def test_compute_identity_threshold_zero_vs_none():
+    pm = ProteomeManager()
+    pm.sequences = {"P1": "AAAA", "P2": "TTTT"}  # identity == 0.0
+
+    pm.compute_identity(n_jobs=1, similarity_threshold=0.0)
+    assert len(pm.high_similarity_pairs) == 1
+
+    pm.compute_identity(n_jobs=1, similarity_threshold=None)
+    assert pm.high_similarity_pairs == []
+
+
+def test_summary_return_annotation_is_dict():
+    assert ProteomeManager.summary.__annotations__.get("return") in (dict, "dict")
+
+
+class TestSearchPdbSequenceContract:
+    def test_sends_polymer_instance_and_timeout_and_parses_dot_identifier(self):
+        mock_response = Mock()
+        mock_response.json.return_value = {
+            "result_set": [
+                {"identifier": "4HHB.A", "score": 0.92},
+                {"identifier": "1ABC.B", "score": 0.60},
+            ]
+        }
+        with patch("requests.post", return_value=mock_response) as mock_post:
+            df = ProteomeManager.search_pdb_sequence("MKTAYIAK", protein_name="P1", timeout=15)
+
+        _, kwargs = mock_post.call_args
+        assert kwargs["json"]["return_type"] == "polymer_instance"
+        assert kwargs["timeout"] == 15
+        assert list(df["PDB_code"]) == ["4HHB", "1ABC"]
+        assert list(df["PDB_chain"]) == ["A", "B"]
+
+    def test_default_timeout_passed_to_requests_post(self):
+        mock_response = Mock()
+        mock_response.json.return_value = {}
+        with patch("requests.post", return_value=mock_response) as mock_post:
+            ProteomeManager.search_pdb_sequence("MKTAYIAK")
+
+        _, kwargs = mock_post.call_args
+        assert "timeout" in kwargs
+        assert kwargs["timeout"] > 0
+
+
+class TestAlignSequencesContract:
+    def test_empty_seq1_raises_value_error(self):
+        with pytest.raises(ValueError):
+            ProteomeManager.align_sequences("", "MKTAY")
+
+    def test_empty_seq2_raises_value_error(self):
+        with pytest.raises(ValueError):
+            ProteomeManager.align_sequences("MKTAY", "")
+
+    def test_query_coverage_bounded_when_target_much_longer(self):
+        seq1 = "MKTAY"
+        seq2 = "CCCCC" + "MKTAY" + "CCCCC"
+        result = ProteomeManager.align_sequences(seq1, seq2)
+        assert 0.0 <= result["coverage"] <= 100.0
+        assert result["coverage"] == pytest.approx(100.0)
+
+    def test_partial_query_coverage_when_query_longer_than_target(self):
+        seq1 = "MKTAYIAKQR"  # len 10
+        seq2 = "MKTAY"       # matches first 5 residues of seq1
+        result = ProteomeManager.align_sequences(seq1, seq2)
+        assert 0.0 < result["coverage"] < 100.0
+        assert result["coverage"] == pytest.approx(50.0)
+
+    def test_coverage_uses_query_intervals_aligned_0_not_target_aligned_1(self):
+        """Explicitly fails if coverage reads best_alignment.aligned[1] instead of aligned[0]."""
+        mock_counts = Mock()
+        mock_counts.identities = 4
+        mock_counts.gaps = 0
+
+        mock_alignment = Mock()
+        mock_alignment.score = 20.0
+        mock_alignment.length = 4
+        mock_alignment.counts.return_value = mock_counts
+        # Asymmetric intervals: query aligned[0] spans 4 aa; target aligned[1] spans 9 aa
+        mock_alignment.aligned = ([(0, 4)], [(0, 9)])
+
+        mock_aligner = Mock()
+        mock_aligner.align.return_value = [mock_alignment]
+
+        with patch("Bio.Align.PairwiseAligner", return_value=mock_aligner):
+            result = ProteomeManager.align_sequences("MKTAYIAKQR", "MKTAYIAKQR")
+
+        assert result["coverage"] == pytest.approx(40.0)
+
+
+class TestScreenProteomeAgainstPdbContract:
+    def test_all_hits_below_cutoff_returns_empty_dataframe(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        hit_df = pd.DataFrame({
+            "protein_name": ["P1"],
+            "PDB_ID": ["1ABC.B"],
+            "PDB_code": ["1ABC"],
+            "PDB_chain": ["B"],
+            "score": [0.05],
+        })
+        with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df):
+            result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
+        assert isinstance(result, pd.DataFrame)
+        assert result.empty
+
+    def test_missing_chain_id_in_molecule_skips_with_warning(self, caplog):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        hit_df = pd.DataFrame({
+            "protein_name": ["P1", "P1"],
+            "PDB_ID": ["4HHB.Z", "4HHB.A"],
+            "PDB_code": ["4HHB", "4HHB"],
+            "PDB_chain": ["Z", "A"],
+            "score": [0.95, 0.90],
+        })
+        mock_mol = Mock()
+        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR"}
+
+        with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
+             patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
+            with caplog.at_level(logging.WARNING):
+                result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
+
+        assert caplog.text
+        assert list(result["PDB_chain"]) == ["A"]
+
+    def test_all_hits_missing_chain_returns_empty_dataframe(self, caplog):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        hit_df = pd.DataFrame({
+            "protein_name": ["P1"],
+            "PDB_ID": ["4HHB.Z"],
+            "PDB_code": ["4HHB"],
+            "PDB_chain": ["Z"],
+            "score": [0.95],
+        })
+        mock_mol = Mock()
+        mock_mol.sequence.return_value = {"A": "MKTAYIAKQR"}
+
+        with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
+             patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
+            with caplog.at_level(logging.WARNING):
+                result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
+
+        assert caplog.text
+        assert isinstance(result, pd.DataFrame)
+        assert result.empty
+
+
+class TestLoadModelInfoContract:
+    def test_load_model_info_monomer_is_staticmethod(self):
+        assert isinstance(
+            ProteomeManager.__dict__["_load_model_info_monomer"],
+            staticmethod,
+        )
+
+    def test_monomer_iptm_none_does_not_crash_groupby_mean(self, tmp_path):
+        """Real monomers have iptm=None; groupby().mean(numeric_only=True) must succeed."""
+        model_dir = _make_model_dir(tmp_path, ["E1A"], n_models=2)
+        pm = ProteomeManager()
+        pm.sequences = {"E1A": "MKTAY"}
+
+        def _mock_monomer_none_iptm(path, engine):
+            eng_val = engine.value if hasattr(engine, "value") else str(engine)
+            return pd.Series({
+                "id": Path(path).parent.name,
+                "model_num": 0,
+                "engine": eng_val,
+                "ptm": 0.85,
+                "iptm": None,
+                "mean_plddt": 88.0,
+                "mean_pae": 4.2,
+                "path": path,
+            })
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool), \
+             patch.object(
+                 ProteomeManager, "_load_model_info_monomer", side_effect=_mock_monomer_none_iptm
+             ):
+            df = pm.load_model_info(str(model_dir), engine="AF3")
+
+        assert len(df) == 2
+        assert pm.model_info_by_orf is not None
+        assert len(pm.model_info_by_orf) == 1
+        assert pm.model_info_by_orf.iloc[0]["ptm"] == pytest.approx(0.85)
+
+    def test_colabfold_prefers_unrelaxed_without_double_counting_relaxed(self, tmp_path):
+        orf_dir = tmp_path / "E1A"
+        orf_dir.mkdir()
+        (orf_dir / "E1A_unrelaxed_rank_001_alphafold2_ptm_model_1_seed_000.pdb").touch()
+        (orf_dir / "E1A_relaxed_rank_001_alphafold2_ptm_model_1_seed_000.pdb").touch()
+        (orf_dir / "E1A_unrelaxed_rank_002_alphafold2_ptm_model_2_seed_000.pdb").touch()
+        (orf_dir / "E1A_relaxed_rank_002_alphafold2_ptm_model_2_seed_000.pdb").touch()
+
+        pm = ProteomeManager()
+        pm.sequences = {"E1A": "MKTAY"}
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool), \
+             patch.object(ProteomeManager, "_load_model_info_monomer", side_effect=_mock_monomer):
+            df = pm.load_model_info(str(tmp_path), engine="ColabFold")
+
+        assert len(df) == 2
+        assert all("_unrelaxed_rank_" in Path(p).name for p in df["path"])
+
+    def test_colabfold_falls_back_to_relaxed_when_no_unrelaxed(self, tmp_path):
+        orf_dir = tmp_path / "E1A"
+        orf_dir.mkdir()
+        (orf_dir / "E1A_relaxed_rank_002_alphafold2_ptm_model_2_seed_000.pdb").touch()
+        (orf_dir / "E1A_relaxed_rank_001_alphafold2_ptm_model_1_seed_000.pdb").touch()
+        (orf_dir / "other_non_ranked.pdb").touch()
+
+        pm = ProteomeManager()
+        pm.sequences = {"E1A": "MKTAY"}
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool), \
+             patch.object(ProteomeManager, "_load_model_info_monomer", side_effect=_mock_monomer):
+            df = pm.load_model_info(str(tmp_path), engine="ColabFold")
+
+        assert len(df) == 2
+        names = [Path(p).name for p in df["path"]]
+        assert all("_relaxed_rank_" in name for name in names)
+        assert names == sorted(names)
+
+    def test_colabfold_falls_back_to_generic_pdb_when_no_ranked(self, tmp_path):
+        orf_dir = tmp_path / "E1A"
+        orf_dir.mkdir()
+        (orf_dir / "model_b.pdb").touch()
+        (orf_dir / "model_a.pdb").touch()
+
+        pm = ProteomeManager()
+        pm.sequences = {"E1A": "MKTAY"}
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool), \
+             patch.object(ProteomeManager, "_load_model_info_monomer", side_effect=_mock_monomer):
+            df = pm.load_model_info(str(tmp_path), engine="ColabFold")
+
+        names = [Path(p).name for p in df["path"]]
+        assert names == ["model_a.pdb", "model_b.pdb"]
+
+    def test_seq_id_with_glob_metacharacters_does_not_match_other_dir(self, tmp_path):
+        # Decoy dir ORF1 would falsely match a glob pattern "ORF[1]"
+        _make_model_dir(tmp_path, ["ORF1"], n_models=1)
+        pm = ProteomeManager()
+        pm.sequences = {"ORF[1]": "MKTAY"}
+
+        with patch("concurrent.futures.ProcessPoolExecutor", _SyncPool), \
+             patch.object(ProteomeManager, "_load_model_info_monomer", side_effect=_mock_monomer):
+            df = pm.load_model_info(str(tmp_path), engine="AF3")
+
+        assert df.empty
+
+
+class TestDescribeOrfContract:
+    def test_single_orf_proteome_empty_identity_table_no_crash(self, capsys):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        pm.identity_table = pd.DataFrame(columns=["ORF1", "ORF2", "Identity"])
+
+        pm.describe_orf("P1")
+        out = capsys.readouterr().out
+        assert "[SIMILARITY]" in out
+        assert "no other ORFs to compare" in out
+
+    @pytest.mark.parametrize("bad_iptm", [None, float("nan")])
+    def test_handles_none_and_nan_iptm_in_models_section(self, capsys, bad_iptm):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        pm.identity_table = pd.DataFrame(columns=["ORF1", "ORF2", "Identity"])
+        pm.model_info_by_model = pd.DataFrame({
+            "id": ["P1", "P1"],
+            "ptm": [0.80, 0.82],
+            "iptm": [bad_iptm, bad_iptm],
+            "mean_plddt": [85.0, 86.0],
+        })
+        pm._model_engine = "af3"
+
+        pm.describe_orf("P1")
+        out = capsys.readouterr().out
+        assert "[MODELS]" in out
+        assert "0.800" in out
+        assert "85.000" in out
+        assert "N/A" in out
+
+
+class TestViewContract:
+    @staticmethod
+    def _patch_model_cls(mock_model_cls):
+        import contextlib
+        import virus_interactome.proteome_manager as pm_mod
+
+        @contextlib.contextmanager
+        def _cm():
+            with contextlib.ExitStack() as stack:
+                stack.enter_context(patch("virus_interactome.model.Model", mock_model_cls))
+                if hasattr(pm_mod, "Model"):
+                    stack.enter_context(patch.object(pm_mod, "Model", mock_model_cls))
+                yield
+
+        return _cm()
+
+    def test_single_model_omits_mm_quotes_paths_and_cleans_temp_cxc(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/dir with spaces/model_0.cif"]}
+        pm._model_engine = "af3"
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {"scores": "/dir with spaces/scores_0.json"}
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            cxc_path = Path(cmd[1])
+            captured["cmd"] = cmd
+            captured["cxc_path"] = cxc_path
+            captured["script"] = cxc_path.read_text()
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run):
+            pm.view("P1")
+
+        script = captured["script"]
+        assert 'open "/dir with spaces/model_0.cif"' in script
+        assert "color bfactor palette alphafold" in script
+        assert "mm #2-" not in script
+        assert 'alphafold pae #1 file "/dir with spaces/scores_0.json"' in script
+        assert not captured["cxc_path"].exists()
+
+    @pytest.mark.parametrize(
+        "mode,expected_line",
+        [
+            ("chain", "rainbow chain"),
+            ("rainbow", "rainbow"),
+        ],
+    )
+    def test_view_coloring_modes_chain_and_rainbow(self, mode, expected_line):
+        from virus_interactome.model import Engine
+
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/d/model_0.pdb"]}
+        pm._model_engine = Engine.COLABFOLD
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {"scores": "/d/scores_0.json"}
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            cxc_path = Path(cmd[1])
+            captured["cxc_path"] = cxc_path
+            captured["script"] = cxc_path.read_text()
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run):
+            pm.view("P1", mode=mode)
+
+        lines = captured["script"].splitlines()
+        assert expected_line in lines
+        assert "color bfactor palette alphafold" not in lines
+        assert 'alphafold pae #1 file "/d/scores_0.json"' in captured["script"]
+        assert not captured["cxc_path"].exists()
+
+    def test_missing_scores_extra_file_omits_pae_without_crash(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/d/model_0.cif"]}
+        pm._model_engine = "af3"
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {}  # no "scores" key
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            cxc_path = Path(cmd[1])
+            captured["cxc_path"] = cxc_path
+            captured["script"] = cxc_path.read_text()
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run):
+            pm.view("P1")
+
+        assert 'open "/d/model_0.cif"' in captured["script"]
+        assert "alphafold pae" not in captured["script"]
+        assert not captured["cxc_path"].exists()
+
+    def test_multi_model_sorts_paths_for_open_pae_and_emits_mm(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/d/model_2.cif", "/d/model_0.cif", "/d/model_1.cif"]}
+        pm._model_engine = "af3"
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {"scores": "/d/model_0_scores.json"}
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            cxc_path = Path(cmd[1])
+            captured["cxc_path"] = cxc_path
+            captured["script"] = cxc_path.read_text()
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run):
+            pm.view("P1")
+
+        script = captured["script"]
+        idx0 = script.index('open "/d/model_0.cif"')
+        idx1 = script.index('open "/d/model_1.cif"')
+        idx2 = script.index('open "/d/model_2.cif"')
+        assert idx0 < idx1 < idx2
+        assert "mm #2-3 to #1" in script
+        # #1's PAE must be loaded from sorted(model_paths)[0]
+        assert mock_model_cls.call_args[0][0] == "/d/model_0.cif"
+        assert not captured["cxc_path"].exists()
+
+    @pytest.mark.parametrize("boltz_engine", ["boltz", "Engine.BOLTZ"])
+    def test_boltz_engine_skips_alphafold_pae(self, boltz_engine):
+        from virus_interactome.model import Engine
+
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/d/boltz_0.cif"]}
+        pm._model_engine = Engine.BOLTZ if boltz_engine == "Engine.BOLTZ" else boltz_engine
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {"scores": "/d/confidence_boltz_0.json"}
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run(cmd, *args, **kwargs):
+            cxc_path = Path(cmd[1])
+            captured["cxc_path"] = cxc_path
+            captured["script"] = cxc_path.read_text()
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run):
+            pm.view("P1")
+
+        assert "alphafold pae" not in captured["script"]
+        assert not captured["cxc_path"].exists()
+
+    def test_temp_cxc_deleted_even_when_subprocess_raises(self):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAY"}
+        pm.orf_models = {"P1": ["/d/model_0.cif"]}
+        pm._model_engine = "af3"
+
+        mock_mod = Mock()
+        mock_mod._extra_files = {}
+        mock_model_cls = Mock(return_value=mock_mod)
+
+        captured = {}
+
+        def fake_run_raises(cmd, *args, **kwargs):
+            captured["cxc_path"] = Path(cmd[1])
+            assert captured["cxc_path"].exists()
+            raise RuntimeError("chimerax failed")
+
+        with self._patch_model_cls(mock_model_cls), \
+             patch("subprocess.run", side_effect=fake_run_raises):
+            with pytest.raises(RuntimeError, match="chimerax failed"):
+                pm.view("P1")
+
+        assert not captured["cxc_path"].exists()
