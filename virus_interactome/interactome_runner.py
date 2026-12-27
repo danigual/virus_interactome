@@ -253,13 +253,13 @@ class InteractomeRunner:
         dry_run: bool = False,
     ) -> dict:
         """Runs colabfold_batch for a single FASTA and captures result."""
-        output_dir.mkdir(parents=True, exist_ok=True)
         full_cmd = base_cmd + [str(fasta_path), str(output_dir)]
 
         if dry_run:
             logger.info(f"[DRY RUN] {name}: {' '.join(full_cmd)}")
             return {"name": name, "status": "DRY_RUN", "returncode": 0, "elapsed_s": 0.0}
 
+        output_dir.mkdir(parents=True, exist_ok=True)
         log_file = output_dir / "colabfold.log"
         t0 = time.time()
 
@@ -559,7 +559,6 @@ class InteractomeRunner:
         """
         csv_path = Path(csv_path)
         out_path = Path(output_dir)
-        out_path.mkdir(parents=True, exist_ok=True)
 
         if not csv_path.exists():
             raise FileNotFoundError(f"ColabFold input CSV not found: {csv_path}")
@@ -574,6 +573,7 @@ class InteractomeRunner:
             logger.info(f"[DRY RUN] CSV batch: {' '.join(full_cmd)}")
             return {"status": "DRY_RUN", "returncode": 0, "elapsed_s": 0.0, "log_path": None}
 
+        out_path.mkdir(parents=True, exist_ok=True)
         log_path = out_path / "colabfold_batch.log"
         logger.info(f"[CSV strategy] Launching batch job. Log: {log_path}")
         logger.debug(f"Command: {' '.join(full_cmd)}")
@@ -660,8 +660,13 @@ class InteractomeRunner:
                 if unique_ranks:
                     pdb_count = len(unique_ranks)
                 else:
-                    # Fallback for non-rank relaxed PDB naming
-                    pdb_count = len(list(job_out.glob("*relaxed*.pdb")))
+                    # Fallback for non-rank PDB naming: deduplicate relaxed/unrelaxed pairs
+                    relaxed_pdbs = [p for p in pdb_files if "relaxed" in p.name.lower()]
+                    canonical = {
+                        re.sub(r"(?:un)?relaxed", "relaxed", p.name, flags=re.IGNORECASE)
+                        for p in relaxed_pdbs
+                    }
+                    pdb_count = len(canonical)
             else:
                 pdb_count = 0
 

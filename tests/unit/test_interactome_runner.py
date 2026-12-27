@@ -560,9 +560,12 @@ class TestWriteMissingJobs:
         missing_dir = tmp_path / "cf_csv_missing"
         with caplog.at_level(logging.WARNING):
             runner.write_missing_jobs(output_path=str(missing_dir))
-        assert any(r.levelno >= logging.WARNING for r in caplog.records)
-        if missing_dir.exists():
-            assert list(missing_dir.iterdir()) == []
+        assert any(
+            r.levelno >= logging.WARNING
+            and "requires per-job fasta inputs" in r.message.lower()
+            for r in caplog.records
+        )
+        assert not missing_dir.exists()
 
     def test_roundtrip_writer_to_runner_af3(self, tmp_path):
         fasta = tmp_path / "prot.fasta"
@@ -772,7 +775,7 @@ class TestCheckColabfoldRunEdge:
         assert "PPI" in df.columns
 
     def test_relaxed_pdb_fallback_without_rank(self, tmp_path):
-        """When PDBs have *relaxed*.pdb WITHOUT _rank_(\\d+), fallback counts models accurately."""
+        """When PDBs lack _rank_(\\d+), fallback deduplicates relaxed/unrelaxed pairs per model."""
         inp = tmp_path / "cf_in"
         out = tmp_path / "cf_out"
         inp.mkdir()
@@ -783,11 +786,13 @@ class TestCheckColabfoldRunEdge:
         job_x_dir.mkdir(parents=True)
         for i in range(1, 6):
             (job_x_dir / f"JobX_relaxed_model_{i}.pdb").touch()
+            (job_x_dir / f"JobX_unrelaxed_model_{i}.pdb").touch()
 
         job_y_dir = out / "JobY"
         job_y_dir.mkdir(parents=True)
         for i in range(1, 4):
             (job_y_dir / f"JobY_relaxed_model_{i}.pdb").touch()
+            (job_y_dir / f"JobY_unrelaxed_model_{i}.pdb").touch()
 
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
         row_x = runner.status[runner.status["PPI"] == "JobX"].iloc[0]
@@ -933,7 +938,7 @@ class TestRunSingleColabfoldJobMocked:
 
 class TestRunColabfoldFastas:
     def test_dry_run_sequential(self, colabfold_dirs):
-        """Runs pending jobs sequentially in dry_run mode without mutating status to FAILED."""
+        """Runs pending jobs sequentially in dry_run mode without creating dirs or flipping status."""
         inp, out = colabfold_dirs
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
         assert (runner.status["status"] == "PENDING").all()
@@ -941,8 +946,11 @@ class TestRunColabfoldFastas:
         assert len(results) == 2
         assert all(r["status"] == "DRY_RUN" for r in results)
         assert all(r["returncode"] == 0 for r in results)
-        # dry_run must not refresh status against empty dirs created by dry_run
-        assert (runner.status["status"] == "PENDING").all()
+        # dry_run must NOT create output directories, so even a fresh check stays PENDING
+        assert not (out / "ProtA__ProtB").exists()
+        assert not (out / "ProtC__ProtD").exists()
+        refreshed = runner.check_colabfold_run()
+        assert (refreshed["status"] == "PENDING").all()
 
     def test_dry_run_parallel(self, colabfold_dirs):
         """L1319-1326: ThreadPoolExecutor branch with max_workers=2."""
@@ -1105,7 +1113,7 @@ class TestRunSingleColabfoldJob:
         assert result["returncode"] == 0
         assert result["elapsed_s"] == 0.0
 
-    def test_dry_run_creates_output_dir(self, tmp_path):
+    def test_dry_run_does_not_create_output_dir(self, tmp_path):
         fasta = tmp_path / "test.fasta"
         fasta.write_text(">test\nAAAA\n")
         out = tmp_path / "new_dir"
@@ -1113,4 +1121,4 @@ class TestRunSingleColabfoldJob:
             name="test", fasta_path=fasta, output_dir=out,
             base_cmd=["echo"], dry_run=True,
         )
-        assert out.exists()
+        assert not out.exists()

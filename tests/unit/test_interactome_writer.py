@@ -723,8 +723,7 @@ class TestWritePooledJobs:
         fasta = tmp_path / "comma.fasta"
         fasta.write_text(">Prot,1\nMKTAY\n>Prot2\nGVALS\n")
         w = InteractomeWriter(fasta)
-        if not any("," in pid for pid in w.proteome_a.sequences):
-            w.proteome_a.sequences["Prot,1"] = "MKTAY"
+        assert "Prot,1" in w.proteome_a.sequences
         with pytest.raises(ValueError):
             w.write_pooled_jobs("colabfold", str(tmp_path / "out"), token_limit=1000)
 
@@ -843,11 +842,15 @@ class TestOverThresholdBehavior:
     ):
         w = InteractomeWriter(mixed_length_fasta)
         out = tmp_path / f"out_{engine}_skip"
-        with caplog.at_level(logging.INFO, logger="virus_interactome.writer"):
-            metas = w.write_interactome_jobs(
-                engine, str(out), mode="intra_pairs",
-                residue_threshold=10, skip_over_threshold=True,
-            )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always", UserWarning)
+            with caplog.at_level(logging.INFO, logger="virus_interactome.writer"):
+                metas = w.write_interactome_jobs(
+                    engine, str(out), mode="intra_pairs",
+                    residue_threshold=10, skip_over_threshold=True,
+                )
+        # Skipped rows must not emit spurious over-threshold UserWarnings on any engine
+        assert not any("exceed" in str(x.message).lower() for x in caught)
         assert len(metas) == 3
 
         under = [m for m in metas if m["total_residues"] <= 10]

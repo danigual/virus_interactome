@@ -460,10 +460,6 @@ class InteractomeWriter:
                 seq_list, name, idA, idB = self._build_seq_list_from_entry(
                     kind, entry, mode, counts_map
                 )
-                is_valid, err = self.check_input(seq_list, residue_threshold)
-                if not is_valid:
-                    raise ValueError(f"Invalid input for ColabFold: {err}")
-
                 if name in seen_names:
                     logger.warning("Duplicate job name '%s' detected in ColabFold batch output.", name)
                 seen_names.add(name)
@@ -476,6 +472,9 @@ class InteractomeWriter:
                     warns.append(f"Skipped: total residues {total_res} exceed {residue_threshold}")
                     file_path_str = ""
                 else:
+                    is_valid, err = self.check_input(seq_list, residue_threshold)
+                    if not is_valid:
+                        raise ValueError(f"Invalid input for ColabFold: {err}")
                     seq_str = self._build_colabfold_seq_str(seq_list)
                     cf_writer.writerow([name, seq_str])
                     written_count += 1
@@ -646,7 +645,7 @@ class InteractomeWriter:
     def get_af3_input(
         seq_list: List[Tuple[str, str, int]],
         job_name: str = "AF3_job",
-        residue_threshold: int = 5000,
+        residue_threshold: int = _ENGINE_CONFIG["af3"]["default_threshold"],
         save_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build and optionally save an AlphaFold 3 JSON input."""
@@ -668,7 +667,7 @@ class InteractomeWriter:
     @staticmethod
     def get_boltz2_input(
         seq_list: List[Tuple[str, str, int]],
-        residue_threshold: int = 1600,
+        residue_threshold: int = _ENGINE_CONFIG["boltz2"]["default_threshold"],
         save_path: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Build and optionally save a Boltz2 YAML input."""
@@ -824,7 +823,7 @@ class InteractomeWriter:
     def get_colabfold_input(
         seq_list: List[Tuple[str, str, int]],
         save_path: Optional[Union[str, Path]] = None,
-        residue_threshold: int = 10000,
+        residue_threshold: int = _ENGINE_CONFIG["colabfold"]["default_threshold"],
     ) -> str:
         """Validate and build a ColabFold multimer sequence string; optionally save as FASTA."""
         is_valid, err = InteractomeWriter.check_input(seq_list, residue_threshold)

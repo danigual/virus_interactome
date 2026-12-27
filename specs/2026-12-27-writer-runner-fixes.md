@@ -48,8 +48,8 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27 (including `PENDI
     - `homomers`: when `ids_a is not None`, keep `(pid, copies)` where `pid in ids_a_set`.
     - `single`: forward `ids_a` and `ids_b` with `is not None` semantics to `generate_single_run`.
 - **ColabFold input validation (`_write_colabfold_csv_jobs` and `get_colabfold_input`):**
-  - `get_colabfold_input(seq_list, residue_threshold=10000, save_path=None)` gains optional `residue_threshold: int = 10000` (matching `_ENGINE_CONFIG["colabfold"]["default_threshold"]`, preserving positional compatibility with `(seq_list, save_path=...)` when called with keyword `save_path` — keep parameter order `(seq_list, save_path=None, residue_threshold=10000)` so positional `get_colabfold_input(seqs, path)` also stays 100% compatible!).
-  - Both `_write_colabfold_csv_jobs` and `get_colabfold_input` call `is_valid, err = InteractomeWriter.check_input(seq_list, residue_threshold)` and raise `ValueError(f"Invalid input for ColabFold: {err}")` when `not is_valid` (matching `get_af3_input` / `get_boltz2_input`).
+  - `get_colabfold_input(seq_list, save_path=None, residue_threshold=_ENGINE_CONFIG["colabfold"]["default_threshold"])` gains optional `residue_threshold: int` (defaulting to `_ENGINE_CONFIG["colabfold"]["default_threshold"]`, i.e. 10000, while keeping parameter order `(seq_list, save_path=None, residue_threshold=...)` so positional `get_colabfold_input(seqs, path)` stays 100% compatible).
+  - Both `_write_colabfold_csv_jobs` (on every written row, matching AF3/Boltz-2) and `get_colabfold_input` call `is_valid, err = InteractomeWriter.check_input(seq_list, residue_threshold)` and raise `ValueError(f"Invalid input for ColabFold: {err}")` when `not is_valid` (matching `get_af3_input` / `get_boltz2_input`).
 - **Duplicate job name warning (`write_interactome_jobs`):**
   - Tracks seen job `name`s within a `write_interactome_jobs` call; if a duplicate `name` occurs (e.g. `mode="single"` in `inter` mode when `proteome_a` and `proteome_b` share a protein ID), logs a clear `WARNING` that the output/entry collides.
 - **`write_pooled_jobs(engine, output_dir, token_limit, ...)`:**
