@@ -5,7 +5,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from pathlib import Path
-from matplotlib.patches import Rectangle
+from matplotlib.patches import Patch, Rectangle
 from mpl_toolkits.axes_grid1.inset_locator import inset_axes
 from .utils import process_full_data_colabfold
 
@@ -41,50 +41,53 @@ def plot_paes(
     matplotlib.axes.Axes
         The axes containing the plot.
     """
-    if ax is not None:
+    created_fig = ax is None
+    if created_fig:
+        fig, ax = plt.subplots(figsize=(8, 6))
+    else:
         plt.sca(ax)
         fig = ax.figure
-    else:
-        fig, ax = plt.subplots(figsize=(8, 6))
-    
-    # Plot the matrix
-    im = ax.imshow(pae_matrix, cmap='Greens_r', origin='upper', vmin=0, vmax=25)
 
-    # Draw chain boundaries
-    if chain_boundaries is not None:
-        chain_ids = []
-        midpoints = []
-        for chain_id, (start_idx, end_idx) in chain_boundaries.items():
-            ax.axhline(end_idx + 0.5, color='black', linewidth=0.75, linestyle="dashed")
-            ax.axvline(end_idx + 0.5, color='black', linewidth=0.75, linestyle="dashed")
-            chain_ids.append(chain_id)
-            midpoints.append((start_idx + end_idx) / 2)
+    try:
+        # Plot the matrix
+        im = ax.imshow(pae_matrix, cmap='Greens_r', origin='upper', vmin=0, vmax=25)
 
-        ax.set_xticks(midpoints)
-        ax.set_yticks(midpoints)
-        ax.set_xticklabels(chain_ids)
-        ax.set_yticklabels(chain_ids)
+        # Draw chain boundaries
+        if chain_boundaries is not None:
+            chain_labels = []
+            midpoints = []
+            for chain_id, (start_idx, end_idx) in chain_boundaries.items():
+                ax.axhline(end_idx + 0.5, color='black', linewidth=0.75, linestyle="dashed")
+                ax.axvline(end_idx + 0.5, color='black', linewidth=0.75, linestyle="dashed")
+                chain_labels.append(chain_id)
+                midpoints.append((start_idx + end_idx) / 2)
 
-    # Colorbar
-    axins = inset_axes(ax, width="100%", height="2.5%", loc="lower center", borderpad=-5)
-    cbar = fig.colorbar(im, cax=axins, orientation="horizontal")
-    cbar.set_label("Expected position error (Ångströms)")
+            ax.set_xticks(midpoints)
+            ax.set_yticks(midpoints)
+            ax.set_xticklabels(chain_labels)
+            ax.set_yticklabels(chain_labels)
 
-    if title is not None:
-        ax.set_title(title, loc="center")
-    
-    ax.set_xlabel("Residue Index")
-    ax.set_ylabel("Residue Index")
+        # Colorbar
+        axins = inset_axes(ax, width="100%", height="2.5%", loc="lower center", borderpad=-5)
+        cbar = fig.colorbar(im, cax=axins, orientation="horizontal")
+        cbar.set_label("Expected position error (Ångströms)")
 
-    if save_name:
-        plt.savefig(save_name, dpi=300, bbox_inches="tight")
-        plt.close(fig)
-        return save_name
-    else:
-        plt.show()
-        plt.close(fig)
+        if title is not None:
+            ax.set_title(title, loc="center")
 
-    return ax
+        ax.set_xlabel("Residue Index")
+        ax.set_ylabel("Residue Index")
+
+        if save_name:
+            fig.savefig(save_name, dpi=300, bbox_inches="tight")
+            return save_name
+        elif created_fig:
+            plt.show()
+
+        return ax
+    finally:
+        if created_fig:
+            plt.close(fig)
 
 def plot_plddt(plddts: np.ndarray, 
                chain_boundaries: list = None,
@@ -114,69 +117,81 @@ def plot_plddt(plddts: np.ndarray,
         The axes containing the plot.
     """
 
-    if ax is not None:
-        plt.sca(ax)
-    else:
+    if len(plddts) == 0:
+        raise ValueError("plddts must not be empty.")
+
+    created_fig = ax is None
+    if created_fig:
         fig, ax = plt.subplots(figsize=(20, 5))
-
-    max_length = len(plddts)
-    position = [n + 1 for n in range(len(plddts))]
-
-    ax.add_patch(Rectangle((0, 90), max_length, 10, color="#024fcc"))
-    ax.add_patch(Rectangle((0, 70), max_length, 20, color="#60c2e8"))
-    ax.add_patch(Rectangle((0, 50), max_length, 20, color="#f37842"))
-    ax.add_patch(Rectangle((0, 0), max_length, 50, color="#f9d613"))
-
-    ax.plot(
-        position,
-        plddts,
-        color="black",
-        linewidth=0.5,
-        linestyle="-"
-            )
-    ax.set_xlabel("Position")
-    
-    ax.set_ylim(0, 100)
-    ax.set_xlim(0, max(position) + 10)
-    ax.spines[["right", "top"]].set_visible(False)
-    ax.set_yticks([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
-
-    if chain_boundaries is not None:
-        chain_ids = []
-        midpoints = []
-        for chain_id, (start, end) in chain_boundaries.items():
-            if end == max_length: break
-            ax.axvline(x=end + 1, color="red", linestyle="dashed", linewidth=1)
-            chain_ids.append(chain_id)
-            midpoints.append((start + end) / 2)
-
-        ax.set_xticks(midpoints)
-        ax.set_xticklabels(chain_ids)
-
-    plddt_legend = {
-        "Very high (pLDDT > 90)": "#024fcc86",
-        "High (90 > pLDDT > 70)": "#60c2e886",
-        "Low (70 > pLDDT > 50)": "#f3784286",
-        "Very low (pLDDT < 50)": "#f9d61386",
-    }
-
-    ax.legend(plddt_legend, title="pLDDT Confidence", prop={'size': 10},
-              bbox_to_anchor=(0.85, 1.15),
-              frameon=False,
-              ncol=4)
-
-    ax.set_ylabel("pLDDT")
-
-    if save_name is None:
-        plt.tight_layout()
-        plt.show()
     else:
-        plt.tight_layout()
-        plt.savefig(save_name, dpi=300, bbox_inches="tight")
+        plt.sca(ax)
+        fig = ax.figure
 
-    plt.close(fig)
+    try:
+        max_length = len(plddts)
+        position = [n + 1 for n in range(max_length)]
 
-    return ax
+        ax.add_patch(Rectangle((0, 90), max_length, 10, color="#024fcc"))
+        ax.add_patch(Rectangle((0, 70), max_length, 20, color="#60c2e8"))
+        ax.add_patch(Rectangle((0, 50), max_length, 20, color="#f37842"))
+        ax.add_patch(Rectangle((0, 0), max_length, 50, color="#f9d613"))
+
+        ax.plot(
+            position,
+            plddts,
+            color="black",
+            linewidth=0.5,
+            linestyle="-",
+        )
+        ax.set_xlabel("Position")
+
+        ax.set_ylim(0, 100)
+        ax.set_xlim(0, max(position) + 10)
+        ax.spines[["right", "top"]].set_visible(False)
+        ax.set_yticks([0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100])
+
+        # chain_boundaries uses 0-based inclusive (start, end) indices (matching utils.py)
+        if chain_boundaries is not None:
+            chain_labels = []
+            midpoints = []
+            for chain_id, (start, end) in chain_boundaries.items():
+                if end + 1 < max_length:
+                    ax.axvline(x=end + 1.5, color="red", linestyle="dashed", linewidth=1)
+                chain_labels.append(chain_id)
+                midpoints.append((start + end) / 2 + 1)
+
+            ax.set_xticks(midpoints)
+            ax.set_xticklabels(chain_labels)
+
+        plddt_handles = [
+            Patch(facecolor="#024fcc", label="Very high (pLDDT > 90)"),
+            Patch(facecolor="#60c2e8", label="High (90 > pLDDT > 70)"),
+            Patch(facecolor="#f37842", label="Low (70 > pLDDT > 50)"),
+            Patch(facecolor="#f9d613", label="Very low (pLDDT < 50)"),
+        ]
+
+        ax.legend(
+            handles=plddt_handles,
+            title="pLDDT Confidence",
+            prop={'size': 10},
+            bbox_to_anchor=(0.85, 1.15),
+            frameon=False,
+            ncol=4,
+        )
+
+        ax.set_ylabel("pLDDT")
+
+        if save_name is not None:
+            fig.tight_layout()
+            fig.savefig(save_name, dpi=300, bbox_inches="tight")
+        elif created_fig:
+            fig.tight_layout()
+            plt.show()
+
+        return ax
+    finally:
+        if created_fig:
+            plt.close(fig)
 
 def plot_pae_clusters(submatrix, low_pae_coords: list, cluster_labels_pae: list, save_name:str = None):
 
@@ -209,42 +224,45 @@ def plot_pae_clusters(submatrix, low_pae_coords: list, cluster_labels_pae: list,
         If the input matrix or clustering data is malformed.
     """
 
-    #Visualize the results
+    low_pae_coords = np.asarray(low_pae_coords)
+
+    # Visualize the results
     fig, ax = plt.subplots(1, 2, figsize=(12, 6))
+    try:
+        # Original data heatmap
+        ax[0].imshow(submatrix, vmin=0, vmax=35, aspect="auto", cmap="Greens_r")
+        ax[0].set_title('PAE Submatrix')
+        ax[0].set_xlabel('Chain B Residue Index')
+        ax[0].set_ylabel('Chain A Residue Index')
 
-    #Original data heatmap
-    ax[0].imshow(submatrix, vmin=0, vmax=35, aspect="auto", cmap="Greens_r")
-    ax[0].set_title('PAE Submatrix')
-    ax[0].set_xlabel('Chain B Residue Index')
-    ax[0].set_ylabel('Chain A Residue Index')
+        # DBSCAN clusters
+        if len(low_pae_coords) > 0:
+            scatter = ax[1].scatter(
+                low_pae_coords[:, 1],
+                low_pae_coords[:, 0],
+                alpha=0.6,
+                c=cluster_labels_pae,
+                cmap='tab10',
+                s=30, marker="o", edgecolor='none',
+            )
+            plt.colorbar(scatter, ax=ax[1], label='Cluster ID')
 
+        ax[1].set_title('DBSCAN Clusters of Low PAE')
+        ax[1].set_xlabel('Chain B Residue Index')
+        ax[1].set_ylabel('Chain A Residue Index')
+        ax[1].set_xlim(0, submatrix.shape[1])
+        ax[1].set_ylim(submatrix.shape[0], 0)
 
-    #DBSCAN clusters
-    if len(low_pae_coords)>0:
-        scatter = ax[1].scatter(low_pae_coords[:, 1], 
-                                low_pae_coords[:, 0], 
-                                alpha=0.6, 
-                                c=cluster_labels_pae, 
-                                cmap='tab10', 
-                                s=30, marker="o", edgecolor='none')    
-        plt.colorbar(scatter, ax=ax[1], label='Cluster ID')
-   
-    ax[1].set_title('DBSCAN Clusters of Low PAE')
-    ax[1].set_xlabel('Chain B Residue Index')
-    ax[1].set_ylabel('Chain A Residue Index')
-    ax[1].set_xlim(0, submatrix.shape[1])
-    ax[1].set_ylim(submatrix.shape[0], 0)
+        if save_name is None:
+            fig.tight_layout()
+            plt.show()
+        else:
+            fig.tight_layout()
+            fig.savefig(save_name, dpi=300, bbox_inches="tight")
 
-    if save_name is None:
-        plt.tight_layout()
-        plt.show()
-    else:
-        plt.tight_layout()
-        plt.savefig(save_name, dpi=300, bbox_inches="tight")
-
-    plt.close(fig)
-
-    return save_name
+        return save_name
+    finally:
+        plt.close(fig)
 
 def plot_boxplots (data_type:str, value_matrix:np.array, orf_labels:np.array, output_path:str = None):
     
@@ -277,28 +295,33 @@ def plot_boxplots (data_type:str, value_matrix:np.array, orf_labels:np.array, ou
     FileNotFoundError
         If the output path does not exist.
     """
-    plt.figure(figsize=(12, 6))
-    plt.boxplot(list(value_matrix),
-                tick_labels=list(orf_labels))
-    plt.xticks(rotation=45, ha='right')
-    plt.ylabel(data_type)
-    plt.title(f"{data_type} / ORF")
+    if data_type.lower() not in {"plddt", "pae"}:
+        raise ValueError(f"Unsupported data_type '{data_type}'. Expected 'pLDDT' or 'PAE'.")
 
-    
-    if data_type.lower() == "plddt":
-        plt.axhline(70, color='blue', linestyle='--', label='Confidence threshold (~70)')
-        plt.axhline(90, color='red', linestyle='--', label='Confidence threshold (~90)')
-    elif data_type.lower() == "pae":
-        plt.axhline(10, color='blue', linestyle='--', label='Confidence threshold (~10Å)')
-        plt.axhline(5, color='red', linestyle='--', label='Confidence threshold (~5Å)')
-    
+    fig = plt.figure(figsize=(12, 6))
+    try:
+        plt.boxplot(list(value_matrix), tick_labels=list(orf_labels))
+        plt.xticks(rotation=45, ha='right')
+        plt.ylabel(data_type)
+        plt.title(f"{data_type} / ORF")
 
-    plt.legend()
-    plt.tight_layout()
+        if data_type.lower() == "plddt":
+            plt.axhline(70, color='blue', linestyle='--', label='Confidence threshold (~70)')
+            plt.axhline(90, color='red', linestyle='--', label='Confidence threshold (~90)')
+        elif data_type.lower() == "pae":
+            plt.axhline(10, color='blue', linestyle='--', label='Confidence threshold (~10Å)')
+            plt.axhline(5, color='red', linestyle='--', label='Confidence threshold (~5Å)')
 
-    filename = f"{data_type}_boxplot.png"
-    plt.savefig(os.path.join(output_path, filename), dpi=300, bbox_inches='tight')
-    plt.close()
+        plt.legend()
+        plt.tight_layout()
+
+        if output_path is None:
+            plt.show()
+        else:
+            filename = f"{data_type}_boxplot.png"
+            fig.savefig(os.path.join(output_path, filename), dpi=300, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 def plot_iptm_vs_ptm(df, output_path:str = None):
 
@@ -327,30 +350,37 @@ def plot_iptm_vs_ptm(df, output_path:str = None):
         If the output path does not exist.
     """
 
-    plt.figure(figsize=(12,12))
-    plt.scatter(df['ipTM'], df['pTM'], alpha=0.7)
-    plt.axhline(0.5, color='blue', linestyle='--', label='pTM')
-    plt.axvline(0.6, color='green', linestyle='--', label='ipTM')
-    plt.axvline(0.8, color='red', linestyle='--', label='ipTM')
-    plt.title("iPTM vs pTM")
-    plt.xlabel("iPTM")
-    plt.ylabel("pTM")
-    plt.xlim(0, 1)
-    plt.ylim(0, 1)
-    plt.legend()
-    plt.tight_layout()
-    filename = "iptm_vs_ptm_scatterplot.png"
-    plt.savefig(os.path.join(output_path, filename), dpi=300, bbox_inches='tight')
-    plt.close()
+    fig = plt.figure(figsize=(12, 12))
+    try:
+        plt.scatter(df['ipTM'], df['pTM'], alpha=0.7)
+        plt.axhline(0.5, color='blue', linestyle='--', label='pTM 0.5')
+        plt.axvline(0.6, color='green', linestyle='--', label='ipTM 0.6')
+        plt.axvline(0.8, color='red', linestyle='--', label='ipTM 0.8')
+        plt.title("ipTM vs pTM")
+        plt.xlabel("ipTM")
+        plt.ylabel("pTM")
+        plt.xlim(0, 1)
+        plt.ylim(0, 1)
+        plt.legend()
+        plt.tight_layout()
+        if output_path is None:
+            plt.show()
+        else:
+            filename = "iptm_vs_ptm_scatterplot.png"
+            fig.savefig(os.path.join(output_path, filename), dpi=300, bbox_inches='tight')
+    finally:
+        plt.close(fig)
 
 
-def batch_plotting_colabfold(ppi_folder: str, force: bool = False) -> list:
+def batch_plotting_colabfold(ppi_folder: str, force: bool = False, output_dir: str = None) -> list:
     """
     Generate PAE and pLDDT plots for all ranked models in a single ColabFold PPI output folder.
 
     Mirrors the behaviour of `batch_plotting` (AF3) but for ColabFold `.pdb` outputs.
-    Plots are saved next to each model file as ``{stem}_pae.png`` / ``{stem}_plddt.png``.
-    Existing files are reused without regeneration unless ``force=True``.
+    When ``output_dir`` is provided, plots are written under ``output_dir / ppi_folder.name``
+    so read-only input directories are never modified. When ``output_dir`` is ``None``,
+    legacy sibling-file behaviour is preserved. Existing files are reused without re-parsing
+    PDB/JSON unless ``force=True``.
 
     Parameters
     ----------
@@ -358,6 +388,9 @@ def batch_plotting_colabfold(ppi_folder: str, force: bool = False) -> list:
         Path to a ColabFold PPI subfolder containing ``*_unrelaxed_rank_*.pdb`` model files.
     force : bool, optional
         If True, overwrite existing plot files. Default is False.
+    output_dir : str or Path, optional
+        Root output directory for generated plots. If provided, plots are written under
+        ``Path(output_dir) / Path(ppi_folder).name``. Default is None.
 
     Returns
     -------
@@ -365,39 +398,46 @@ def batch_plotting_colabfold(ppi_folder: str, force: bool = False) -> list:
         Paths of all generated or reused plot files (PAE and pLDDT, interleaved by model rank).
     """
     ppi_folder = Path(ppi_folder)
+    target_dir = (Path(output_dir) / ppi_folder.name) if output_dir is not None else ppi_folder
     model_files = sorted(ppi_folder.glob("*_unrelaxed_rank_*.pdb"))
 
     outputs = []
     for mol_file in model_files:
         stem = mol_file.stem
-        save_path_pae = ppi_folder / f"{stem}_pae.png"
-        save_path_plddt = ppi_folder / f"{stem}_plddt.png"
+        save_path_pae = target_dir / f"{stem}_pae.png"
+        save_path_plddt = target_dir / f"{stem}_plddt.png"
+
+        need_pae = force or not save_path_pae.exists()
+        need_plddt = force or not save_path_plddt.exists()
+
+        if not need_pae and not need_plddt:
+            outputs.extend([save_path_pae, save_path_plddt])
+            continue
 
         try:
             data = process_full_data_colabfold(str(mol_file))
         except (FileNotFoundError, ValueError) as e:
-            print(f"[WARNING] batch_plotting_colabfold: skipping {mol_file.name}: {e}")
+            logger.warning("batch_plotting_colabfold: skipping %s: %s", mol_file.name, e)
             continue
 
-        if save_path_pae.exists() and not force:
-            outputs.append(save_path_pae)
-        else:
+        if output_dir is not None:
+            target_dir.mkdir(parents=True, exist_ok=True)
+
+        if need_pae:
             plot_paes(
                 data["pae"],
                 data["chain_boundaries_by_res"],
                 save_name=str(save_path_pae),
             )
-            outputs.append(save_path_pae)
+        outputs.append(save_path_pae)
 
-        if save_path_plddt.exists() and not force:
-            outputs.append(save_path_plddt)
-        else:
+        if need_plddt:
             plot_plddt(
                 data["ca_plddts"],
                 data["chain_boundaries_by_res"],
                 save_name=str(save_path_plddt),
             )
-            outputs.append(save_path_plddt)
+        outputs.append(save_path_plddt)
 
     return outputs
 
@@ -440,39 +480,42 @@ def plot_confidence_landscape(
     cmap = ListedColormap(af_colors)
     norm = BoundaryNorm([0, 50, 70, 90, 100], cmap.N)
 
-    plt.figure(figsize=(10, 8))
+    fig = plt.figure(figsize=(10, 8))
+    try:
+        sizes = np.sqrt(df[msa_col].fillna(0)) * 8 + 15 if msa_col and msa_col in df.columns else 40
+        rng = np.random.default_rng(0)
+        x_values = df[pdockq2_col] + rng.normal(0, 0.003, size=len(df))
+        y_values = df[y_col] + rng.normal(0, 0.003, size=len(df))
 
-    sizes = np.sqrt(df[msa_col].fillna(0)) * 8 + 15 if msa_col and msa_col in df.columns else 40
-    rng = np.random.default_rng(0)
-    x_values = df[pdockq2_col] + rng.normal(0, 0.003, size=len(df))
-    y_values = df[y_col] + rng.normal(0, 0.003, size=len(df))
+        scatter_kwargs = dict(s=sizes, alpha=0.75, edgecolors="black", linewidths=0.5)
+        if plddt_col:
+            scatter_kwargs.update(c=df[plddt_col], cmap=cmap, norm=norm)
+        else:
+            scatter_kwargs["c"] = "gray"
 
-    scatter = plt.scatter(
-        x_values, y_values, s=sizes,
-        c=df[plddt_col] if plddt_col else "gray",
-        cmap=cmap, norm=norm, alpha=0.75, edgecolors="black", linewidths=0.5,
-    )
+        scatter = plt.scatter(x_values, y_values, **scatter_kwargs)
 
-    plt.axhline(0.4, color="gray", linestyle="--", alpha=0.4, label="ipSAE_dom 0.4")
-    plt.axvline(0.23, color="gray", linestyle="--", alpha=0.4, label="pDockQ2 0.23")
-    plt.xlabel("Physical Plausibility (pDockQ2)")
-    plt.ylabel(f"Interface Confidence ({y_col})")
-    plt.title(title)
+        plt.axhline(0.4, color="gray", linestyle="--", alpha=0.4, label="ipSAE_dom 0.4")
+        plt.axvline(0.23, color="gray", linestyle="--", alpha=0.4, label="pDockQ2 0.23")
+        plt.xlabel("Physical Plausibility (pDockQ2)")
+        plt.ylabel(f"Interface Confidence ({y_col})")
+        plt.title(title)
 
-    if plddt_col:
-        cbar = plt.colorbar(scatter, ticks=[25, 60, 80, 95])
-        cbar.set_ticklabels(["<50 (Very Low)", "50-70 (Low)", "70-90 (High)", ">90 (Very High)"])
-        cbar.set_label("Mean pLDDT (Global Model Confidence)")
+        if plddt_col:
+            cbar = plt.colorbar(scatter, ticks=[25, 60, 80, 95])
+            cbar.set_ticklabels(["<50 (Very Low)", "50-70 (Low)", "70-90 (High)", ">90 (Very High)"])
+            cbar.set_label("Mean pLDDT (Global Model Confidence)")
 
-    plt.legend(loc="upper left", fontsize=9, frameon=True)
-    plt.grid(True, linestyle=":", alpha=0.3)
+        plt.legend(loc="upper left", fontsize=9, frameon=True)
+        plt.grid(True, linestyle=":", alpha=0.3)
 
-    if output_path:
-        plt.savefig(output_path, dpi=300, bbox_inches="tight")
-        logger.info(f"Confidence landscape saved to {output_path}")
-    else:
-        plt.show()
-    plt.close()
+        if output_path:
+            fig.savefig(output_path, dpi=300, bbox_inches="tight")
+            logger.info(f"Confidence landscape saved to {output_path}")
+        else:
+            plt.show()
+    finally:
+        plt.close(fig)
 
 
 def plot_interactive_landscape(
@@ -511,20 +554,33 @@ def plot_interactive_landscape(
         df["Confidence_Level"] = pd.cut(
             df[plddt_col], bins=[0, 50, 70, 90, 100],
             labels=["Very Low (<50)", "Low (50-70)", "High (70-90)", "Very High (>90)"],
+            include_lowest=True,
         )
 
     size_col = "Size"
     df[size_col] = np.sqrt(df[msa_col].fillna(0)) + 5 if msa_col else 10
 
+    hover_data = {
+        y_col: ":.3f",
+        pdockq2_col: ":.3f",
+        size_col: False,
+    }
+    if "ORF_A" in df.columns:
+        hover_data["ORF_A"] = True
+    if "ORF_B" in df.columns:
+        hover_data["ORF_B"] = True
+    if msa_col is not None:
+        hover_data[msa_col] = True
+    if plddt_col is not None:
+        hover_data["Confidence_Level"] = False
+
+    hover_name = "PPI" if "PPI" in df.columns else None
+
     fig = px.scatter(
         df, x=pdockq2_col, y=y_col, size=size_col,
         color="Confidence_Level" if plddt_col else None,
-        hover_name="PPI",
-        hover_data={
-            "ORF_A": True, "ORF_B": True, msa_col: True,
-            y_col: ":.3f", pdockq2_col: ":.3f",
-            size_col: False, "Confidence_Level": False,
-        },
+        hover_name=hover_name,
+        hover_data=hover_data,
         color_discrete_map={
             "Very High (>90)": "#0053D6", "High (70-90)": "#65CBF3",
             "Low (50-70)": "#FFDB13", "Very Low (<50)": "#FF7D45",
@@ -597,7 +653,7 @@ def plot_network(
     cmap = cm.viridis
     node_colors = [cmap(norm(color_vals[n])) for n in G.nodes()]
 
-    edge_weights = np.array([G[u][v]["weight"] for u, v in G.edges()])
+    edge_weights = np.array([G[u][v].get("weight", 1.0) for u, v in G.edges()], dtype=float)
     if len(edge_weights) > 0 and edge_weights.max() > edge_weights.min():
         edge_widths = 0.5 + 2.5 * (edge_weights - edge_weights.min()) / (
             edge_weights.max() - edge_weights.min()
@@ -605,48 +661,53 @@ def plot_network(
     else:
         edge_widths = np.full(len(edge_weights), 1.5)
 
+    has_hub = "is_hub" in node_lookup.columns
+    has_bottleneck = "is_bottleneck" in node_lookup.columns
+
     def _node_edge_color(node: str) -> str:
         if node not in node_lookup.index:
             return "grey"
-        if node_lookup.at[node, "is_hub"]:
+        if has_hub and bool(node_lookup.at[node, "is_hub"]):
             return "red"
-        if node_lookup.at[node, "is_bottleneck"]:
+        if has_bottleneck and bool(node_lookup.at[node, "is_bottleneck"]):
             return "blue"
         return "grey"
 
     node_edge_colors = [_node_edge_color(n) for n in G.nodes()]
 
     fig, ax = plt.subplots(figsize=(12, 9))
-    nx.draw_networkx_edges(G, pos, ax=ax, width=edge_widths, alpha=0.4, edge_color="grey")
-    nx.draw_networkx_nodes(
-        G, pos, ax=ax,
-        node_size=[node_sizes[n] for n in G.nodes()],
-        node_color=node_colors,
-        edgecolors=node_edge_colors,
-        linewidths=2.0, alpha=0.9,
-    )
+    try:
+        nx.draw_networkx_edges(G, pos, ax=ax, width=edge_widths, alpha=0.4, edge_color="grey")
+        nx.draw_networkx_nodes(
+            G, pos, ax=ax,
+            node_size=[node_sizes[n] for n in G.nodes()],
+            node_color=node_colors,
+            edgecolors=node_edge_colors,
+            linewidths=2.0, alpha=0.9,
+        )
 
-    top_nodes = set(network_df.nlargest(label_top_n, size_by)["protein"].tolist())
-    labels = {n: n for n in G.nodes() if n in top_nodes}
-    nx.draw_networkx_labels(G, pos, labels=labels, ax=ax, font_size=8, font_weight="bold")
+        top_nodes = set(network_df.nlargest(label_top_n, size_by)["protein"].tolist())
+        labels = {n: n for n in G.nodes() if n in top_nodes}
+        nx.draw_networkx_labels(G, pos, labels=labels, ax=ax, font_size=8, font_weight="bold")
 
-    sm = cm.ScalarMappable(cmap=cmap, norm=norm)
-    sm.set_array([])
-    plt.colorbar(sm, ax=ax, label=color_by.replace("_", " ").title(), shrink=0.7)
+        sm = cm.ScalarMappable(cmap=cmap, norm=norm)
+        sm.set_array([])
+        plt.colorbar(sm, ax=ax, label=color_by.replace("_", " ").title(), shrink=0.7)
 
-    legend_elements = [
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="grey",
-               markeredgecolor="red", markersize=10, label="Hub"),
-        Line2D([0], [0], marker="o", color="w", markerfacecolor="grey",
-               markeredgecolor="blue", markersize=10, label="Bottleneck"),
-    ]
-    ax.legend(handles=legend_elements, loc="upper left", fontsize=9)
-    ax.set_title(title)
-    ax.axis("off")
+        legend_elements = [
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="grey",
+                   markeredgecolor="red", markersize=10, label="Hub"),
+            Line2D([0], [0], marker="o", color="w", markerfacecolor="grey",
+                   markeredgecolor="blue", markersize=10, label="Bottleneck"),
+        ]
+        ax.legend(handles=legend_elements, loc="upper left", fontsize=9)
+        ax.set_title(title)
+        ax.axis("off")
 
-    if output_path:
-        plt.savefig(output_path, dpi=300, bbox_inches="tight")
-        logger.info(f"Network plot saved to {output_path}")
-    else:
-        plt.show()
-    plt.close()
+        if output_path:
+            fig.savefig(output_path, dpi=300, bbox_inches="tight")
+            logger.info(f"Network plot saved to {output_path}")
+        else:
+            plt.show()
+    finally:
+        plt.close(fig)

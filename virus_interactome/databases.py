@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 import logging
 from pathlib import Path
 from typing import Dict, FrozenSet, List, Optional, Set, Tuple, Union
@@ -49,8 +50,8 @@ class DatabaseClient:
             a warning.
         """
         path = Path(path)
-        sep = "\t" if path.suffix in {".tsv", ".txt"} else ","
-        df = pd.read_csv(path, sep=sep, dtype=str)
+        sep = "\t" if path.suffix.lower() in {".tsv", ".txt"} else ","
+        df = pd.read_csv(path, sep=sep, dtype=str, keep_default_na=False)
 
         for col in (col_a, col_b):
             if col not in df.columns:
@@ -59,6 +60,11 @@ class DatabaseClient:
                     f"Available columns: {df.columns.tolist()}"
                 )
 
+        # Strip whitespace from protein ID columns
+        df[col_a] = df[col_a].str.strip()
+        if col_b != col_a:
+            df[col_b] = df[col_b].str.strip()
+
         if filters:
             for col, values in filters.items():
                 if col not in df.columns:
@@ -66,18 +72,35 @@ class DatabaseClient:
                         f"Filter column '{col}' not found in '{path.name}'. "
                         f"Available columns: {df.columns.tolist()}"
                     )
-                df = df[df[col].isin([str(v) for v in values])]
+                if isinstance(values, (str, bytes)) or not isinstance(values, Iterable):
+                    raise TypeError(
+                        f"Filter values for column '{col}' must be a non-string iterable "
+                        f"(e.g. list/set/tuple), got {type(values).__name__}."
+                    )
+                allowed = {str(v).strip() for v in values}
+                df = df[df[col].str.strip().isin(allowed)]
             df = df.reset_index(drop=True)
+
+        # Drop rows with empty protein IDs after filters (avoids ghost '' / 'nan' pairs)
+        blank_mask = (df[col_a] == "") | (df[col_b] == "")
+        n_dropped = int(blank_mask.sum())
+        if n_dropped > 0:
+            logger.warning(
+                "Dropped %d row(s) with empty protein IDs from '%s'.",
+                n_dropped,
+                path.name,
+            )
+            df = df[~blank_mask].reset_index(drop=True)
 
         requested_extra = extra_cols or []
         missing = [c for c in requested_extra if c not in df.columns]
         if missing:
             logger.warning("extra_cols not found and will be skipped: %s", missing)
-        keep = [col_a, col_b] + [c for c in requested_extra if c in df.columns]
+        keep = list(dict.fromkeys([col_a, col_b] + [c for c in requested_extra if c in df.columns]))
         metadata = df[keep].copy().reset_index(drop=True)
 
         ppis: Set[FrozenSet[str]] = {
-            frozenset({str(a), str(b)})
+            frozenset({a, b})
             for a, b in zip(metadata[col_a], metadata[col_b])
         }
 
@@ -101,8 +124,30 @@ class DatabaseClient:
         return len(self._ppis)
 
     def __contains__(self, pair: Union[Tuple[str, str], FrozenSet[str]]) -> bool:
-        """``(A, B) in client`` — order-independent."""
-        return frozenset(pair) in self._ppis
+        """``(A, B) in client`` — order-independent.
+
+        Accepts a 2-element tuple/list ``(id_a, id_b)`` of ``str`` (including
+        homodimers ``(id_a, id_a)``) or a ``set``/``frozenset`` of 1–2 ``str``.
+        """
+        if isinstance(pair, (str, bytes)):
+            raise TypeError(
+                f"Expected a 2-tuple/list or 1–2 element set/frozenset of str, got {type(pair).__name__}."
+            )
+        if isinstance(pair, (tuple, list)):
+            if len(pair) != 2 or not all(isinstance(x, str) for x in pair):
+                raise TypeError(
+                    "Pair sequence must contain exactly 2 str protein IDs."
+                )
+            return frozenset(pair) in self._ppis
+        if isinstance(pair, (set, frozenset)):
+            if len(pair) not in (1, 2) or not all(isinstance(x, str) for x in pair):
+                raise TypeError(
+                    "Pair set/frozenset must contain 1 or 2 str protein IDs."
+                )
+            return frozenset(pair) in self._ppis
+        raise TypeError(
+            f"Expected a 2-tuple/list or 1–2 element set/frozenset of str, got {type(pair).__name__}."
+        )
 
     @property
     def proteins(self) -> Set[str]:

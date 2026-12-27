@@ -954,17 +954,17 @@ class TestRunFullPipelineIpsaeFilter:
 class TestGetCandidateClusters:
     @pytest.fixture
     def analyzer_with_geometry_clusters(self, dummy_interactome_csv, tmp_path):
-        """Analyzer with cluster data that has full geometry columns."""
+        """Analyzer with cluster data that has full geometry columns (y = Chain A, x = Chain B)."""
         cluster_csv = tmp_path / "geo_clusters.csv"
         cluster_csv.write_text(
             "PPI,path,cluster_id,model_num,cluster_ratio,x_len,y_len,x_min,x_max,y_min,y_max\n"
-            # High ratio, x > y → Binder=A=ProtA, Peptide=B=ProtB
+            # High ratio, x >= y (Chain B longer) -> Binder=B=ProtB (1..51), Peptide=A=ProtA (101..106)
             "ProtA__ProtB,/fake/m1.cif,0,1,10.0,50,5,0,50,100,105\n"
-            # High ratio, y > x → Binder=B=ProtB, Peptide=A=ProtA
+            # High ratio, y > x (Chain A longer) -> Binder=A=ProtA (101..141), Peptide=B=ProtB (1..6)
             "ProtA__ProtB,/fake/m2.cif,1,2,9.0,5,40,0,5,100,140\n"
-            # Low ratio → excluded
+            # Low ratio -> excluded
             "ProtA__ProtC,/fake/m3.cif,0,1,2.0,10,10,0,10,0,10\n"
-            # x_len < min_peptide_len (3 < 5) → excluded even with high ratio
+            # x_len < min_peptide_len (3 < 5) -> excluded even with high ratio
             "ProtA__ProtC,/fake/m4.cif,1,2,8.0,3,40,0,3,0,40\n"
         )
         analyzer = InteractomeAnalyzer()
@@ -978,22 +978,30 @@ class TestGetCandidateClusters:
         assert len(result) == 2
 
     def test_binder_assignment_x_longer(self, analyzer_with_geometry_clusters):
-        """x_len > y_len → Binder=chain A, Peptide=chain B."""
+        """x_len >= y_len (x = Chain B) -> Binder=chain B, Peptide=chain A, 1-based ranges."""
         result = analyzer_with_geometry_clusters._get_candidate_clusters(cluster_ratio_threshold=7.0)
         row = result[result["cluster_id"] == 0].iloc[0]
-        assert row["Binder_chain"] == "A"
-        assert row["Peptide_chain"] == "B"
-        assert row["Binder_name"] == "ProtA"
-        assert row["Peptide_name"] == "ProtB"
-
-    def test_binder_assignment_y_longer(self, analyzer_with_geometry_clusters):
-        """y_len > x_len → Binder=chain B, Peptide=chain A."""
-        result = analyzer_with_geometry_clusters._get_candidate_clusters(cluster_ratio_threshold=7.0)
-        row = result[result["cluster_id"] == 1].iloc[0]
         assert row["Binder_chain"] == "B"
         assert row["Peptide_chain"] == "A"
         assert row["Binder_name"] == "ProtB"
         assert row["Peptide_name"] == "ProtA"
+        assert row["Binder_start"] == 1
+        assert row["Binder_end"] == 51
+        assert row["Peptide_start"] == 101
+        assert row["Peptide_end"] == 106
+
+    def test_binder_assignment_y_longer(self, analyzer_with_geometry_clusters):
+        """y_len > x_len (y = Chain A) -> Binder=chain A, Peptide=chain B, 1-based ranges."""
+        result = analyzer_with_geometry_clusters._get_candidate_clusters(cluster_ratio_threshold=7.0)
+        row = result[result["cluster_id"] == 1].iloc[0]
+        assert row["Binder_chain"] == "A"
+        assert row["Peptide_chain"] == "B"
+        assert row["Binder_name"] == "ProtA"
+        assert row["Peptide_name"] == "ProtB"
+        assert row["Binder_start"] == 101
+        assert row["Binder_end"] == 141
+        assert row["Peptide_start"] == 1
+        assert row["Peptide_end"] == 6
 
     def test_low_ratio_excluded(self, analyzer_with_geometry_clusters):
         result = analyzer_with_geometry_clusters._get_candidate_clusters(cluster_ratio_threshold=7.0)
@@ -1004,16 +1012,16 @@ class TestGetCandidateClusters:
         result = analyzer_with_geometry_clusters._get_candidate_clusters(
             cluster_ratio_threshold=7.0, min_peptide_len=5
         )
-        # Row 4 has x_len=3 < 5 → excluded
+        # Row 4 has x_len=3 < 5 -> excluded
         assert len(result) == 2
 
     def test_empty_cluster_data_returns_empty(self):
-        """No cluster data loaded → returns empty DataFrame."""
+        """No cluster data loaded -> returns empty DataFrame."""
         result = InteractomeAnalyzer()._get_candidate_clusters()
         assert result.empty
 
-    def test_legacy_cluster_ratio_column(self, dummy_interactome_csv, tmp_path):
-        """Legacy 'Cluster_ratio' column name is handled."""
+    def test_legacy_cluster_ratio_column_raises(self, dummy_interactome_csv, tmp_path):
+        """Legacy pre-59fc72c 'Cluster_ratio' column raises ValueError instead of silently running."""
         cluster_csv = tmp_path / "legacy.csv"
         cluster_csv.write_text(
             "PPI,path,cluster_id,Cluster_ratio,x_len,y_len,x_min,x_max,y_min,y_max\n"
@@ -1022,8 +1030,8 @@ class TestGetCandidateClusters:
         analyzer = InteractomeAnalyzer()
         analyzer.interactome_path = str(dummy_interactome_csv)
         analyzer.cluster_path = str(cluster_csv)
-        result = analyzer._get_candidate_clusters(cluster_ratio_threshold=7.0)
-        assert len(result) == 1
+        with pytest.raises(ValueError, match="Cluster_ratio"):
+            analyzer._get_candidate_clusters(cluster_ratio_threshold=7.0)
 
 
 class TestCompareEnginesMissingColSilenced:
