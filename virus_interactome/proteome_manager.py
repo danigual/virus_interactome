@@ -455,9 +455,17 @@ class ProteomeManager:
             for index, row in df_top.iterrows():
                 pdb_id = row['PDB_code']
                 entity_id = row['PDB_chain']  # RCSB polymer_entity ID; matches moleculekit segid
+                if not pdb_id or not entity_id:
+                    logger.warning(
+                        "Malformed PDB hit (PDB_code=%r, entity_id=%r) for protein '%s'; skipping hit.",
+                        pdb_id,
+                        entity_id,
+                        protein_id,
+                    )
+                    continue
                 mol = Molecule(pdb_id)
-                entity_seqs = mol.getSequence(dict_key="segid")
-                if entity_id not in entity_seqs:
+                entity_chains = mol.getSequence(dict_key="chain", sel=f"segid {entity_id}")
+                if not entity_chains:
                     logger.warning(
                         "Entity/segid '%s' not found in PDB '%s' for protein '%s'; skipping hit.",
                         entity_id,
@@ -465,7 +473,8 @@ class ProteomeManager:
                         protein_id,
                     )
                     continue
-                chain_seq = entity_seqs[entity_id]
+                # Take one representative chain of the entity (avoids concatenating homo-oligomer copies)
+                chain_seq = next(iter(entity_chains.values()))
                 align_info = ProteomeManager.align_sequences(sequence, chain_seq)
                 df_top.at[index, 'alignment_score'] = align_info['score']
                 df_top.at[index, 'coverage'] = align_info['coverage']

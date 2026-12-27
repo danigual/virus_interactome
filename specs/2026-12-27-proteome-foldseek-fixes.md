@@ -47,9 +47,10 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
   - Raises `ValueError` if `seq1` or `seq2` is empty.
   - Computes query `coverage` from `best_alignment.aligned[0]` (query intervals, NOT `aligned[1]` target intervals) divided by `len(seq1)` (`0.0 <= coverage <= 100.0`).
 - **`screen_proteome_against_pdb(score_cutoff=0.15, **kwargs)`:**
-  - Calls non-deprecated `mol.getSequence(dict_key="segid")` (empirically verified on real CIF: keys are entity IDs `"1"`, `"2"`, matching RCSB `polymer_entity`).
+  - Skips hits with empty `PDB_code` or `PDB_chain` (logging a warning) before calling `Molecule(...)`.
+  - Calls non-deprecated `mol.getSequence(dict_key="chain", sel=f"segid {entity_id}")` and takes the first representative chain (`next(iter(entity_chains.values()))`), empirically verified on local CIF (avoids concatenating all copies of homo-oligomeric entities into a single sequence while matching RCSB `polymer_entity` `segid` cleanly).
   - Skips appending empty `df_top` to `all_results` (so when all hits fall below `score_cutoff`, returns an empty `pd.DataFrame()` instead of raising `KeyError: 'alignment_score'`).
-  - If `entity_id` is absent from `mol.getSequence(dict_key="segid")`, logs a warning and skips that hit cleanly (dropping unaligned rows rather than crashing).
+  - If `entity_chains` is empty (entity/segid absent), logs a warning and skips that hit cleanly (dropping unaligned rows rather than crashing).
 - **`describe_orf(...)`:**
   - In `[MODELS]`, formats numeric values with `:.3f` and prints `"N/A"` when a value is `None` or `NaN` (`pd.isna(val)`).
   - In `[SIMILARITY]`, when `identity_sel` is empty (e.g. 1-ORF proteome, `counts.sum() == 0`), prints a clean message (`"  (no other ORFs to compare)"`) instead of dividing by zero (`NaN` → `ValueError`).
@@ -94,12 +95,12 @@ Author: drafted by the agent, approved by Daniel on 2026-12-27.
   - `_check_sequence_validity("")` returns `False` and empty FASTA sequence is rejected into `invalid_sequences`.
   - `normalize_fasta_headers` strips `\r\n` CRLF cleanly.
   - `compute_identity` resets `high_similarity_pairs` across runs and respects `similarity_threshold=0.0`.
-  - `search_pdb_sequence` sends `"return_type": "polymer_instance"` with `timeout`, parses `"4HHB.A"` (and legacy `"_"` fallback); `screen_proteome_against_pdb` returns empty DF when all hits are below `score_cutoff` and skips missing chain keys cleanly; `align_sequences` computes query coverage from `aligned[0]` (<= 100% even when target is much longer) and raises `ValueError` on empty sequence.
+  - `search_pdb_sequence` sends `"return_type": "polymer_entity"` with `timeout`, parses `"4HHB_1"` (`PDB_code="4HHB"`, `PDB_chain="1"`); `screen_proteome_against_pdb` returns empty DF when all hits are below `score_cutoff`, skips malformed/empty `PDB_code` or missing `segid` cleanly, calls `getSequence(dict_key="chain", sel=f"segid {entity_id}")` taking a single chain (verified on local CIF simulated as a homo-oligomer so identity stays 100%); `align_sequences` computes query coverage from `aligned[0]` (<= 100% even when target is much longer) and raises `ValueError` on empty sequence.
   - `load_model_info` works with real monomer `iptm=None` (pandas ≥ 2.0), `_load_model_info_monomer` is a staticmethod, ColabFold prefers `_unrelaxed_rank_*` without double-counting `_relaxed_rank_*`, glob metacharacters in `seq_id` are safe.
   - `describe_orf` handles 1-ORF proteome (empty `identity_sel`) and `iptm=None` without crashing.
   - `view()` quotes paths, omits `mm` for 1 model, uses `sorted(model_paths)[0]` for `#1`'s PAE, skips `alphafold pae` for Boltz, and cleans up temp `.cxc` file.
-  - Module import does not call `logging.basicConfig` (verified via inspection / root handler check).
-- `tests/unit/test_interactome_analyzer.py`: remove the 13 migrated Foldseek tests (`TestFoldseekClientInit`, `TestFoldseekSearch`, `TestFoldseekSearchPlddtFilter`, `TestSubmitMissingId`, lines 1755–1904) and the now-unused `FoldseekClient` import.
+  - Module import does not call `logging.basicConfig` (verified via AST check).
+- `tests/unit/test_interactome_analyzer.py`: remove the 22 migrated Foldseek tests (9 in `:1043-1175` + 13 in `:1759-1904`) and the now-unused Foldseek/mock imports.
 - `tests/unit/test_foldseek.py` (dedicated mocked unit-test file, consolidating the valid migrated tests + replacing the 3 bug-freezing assertions + adding full coverage):
   - `__init__` validation (`poll_interval <= 0`, `timeout <= 0`, `plddt_threshold` out of `[0, 100]`).
   - `search()` cache isolation across multiple proteins in the same `out_dir` (protein B never reuses protein A's TSV!), 0-byte TSV is not treated as valid cache, `force=True` bypasses cache, empty `databases=[]` raises `ValueError`, missing `cif_path` raises `FileNotFoundError`.

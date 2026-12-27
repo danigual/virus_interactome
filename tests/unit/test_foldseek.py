@@ -712,7 +712,7 @@ class TestFoldseekDownload:
 
         client = self._client()
         with patch.object(client._requests, "get", return_value=resp):
-            with pytest.raises(RuntimeError, match="UTF-8"):
+            with pytest.raises(RuntimeError, match="archive member"):
                 client._download("ticket_bad_member", tmp_path, "prot5")
 
         resp.__enter__.assert_called_once()

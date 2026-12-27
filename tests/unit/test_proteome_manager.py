@@ -785,11 +785,11 @@ class TestScreenProteomeAgainstPdb:
             "score": [0.9],
         })
         mock_mol = Mock()
-        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
+        mock_mol.getSequence.return_value = {"A": "MKTAYIAKQR"}
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             result = pm.screen_proteome_against_pdb()
-        mock_mol.getSequence.assert_called_once_with(dict_key="segid")
+        mock_mol.getSequence.assert_called_once_with(dict_key="chain", sel="segid 1")
         assert not result.empty
         assert {"alignment_score", "coverage", "identity", "gaps"} <= set(result.columns)
         assert list(result["protein_name"]) == ["P1"]
@@ -812,7 +812,7 @@ class TestScreenProteomeAgainstPdb:
             "score": [0.9, 0.05],
         })
         mock_mol = Mock()
-        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR", "2": "GVALSKMNQT"}
+        mock_mol.getSequence.return_value = {"A": "MKTAYIAKQR"}
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
@@ -1278,14 +1278,16 @@ class TestScreenProteomeAgainstPdbContract:
             "score": [0.95, 0.90],
         })
         mock_mol = Mock()
-        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
+        mock_mol.getSequence.side_effect = lambda dict_key="chain", sel="all": (
+            {"A": "MKTAYIAKQR"} if sel == "segid 1" else {}
+        )
 
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
             with caplog.at_level(logging.WARNING):
                 result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
 
-        mock_mol.getSequence.assert_called_with(dict_key="segid")
+        mock_mol.getSequence.assert_any_call(dict_key="chain", sel="segid 1")
         assert caplog.text
         assert list(result["PDB_chain"]) == ["1"]
 
@@ -1300,7 +1302,7 @@ class TestScreenProteomeAgainstPdbContract:
             "score": [0.95],
         })
         mock_mol = Mock()
-        mock_mol.getSequence.return_value = {"1": "MKTAYIAKQR"}
+        mock_mol.getSequence.return_value = {}
 
         with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
              patch("virus_interactome.proteome_manager.Molecule", return_value=mock_mol):
@@ -1311,8 +1313,27 @@ class TestScreenProteomeAgainstPdbContract:
         assert isinstance(result, pd.DataFrame)
         assert result.empty
 
-    def test_real_cif_entity_id_joins_with_moleculekit_segid(self):
-        """Real moleculekit CIFread maps label_entity_id -> segid ('1', '2'), matching RCSB polymer_entity."""
+    def test_malformed_empty_pdb_code_or_entity_skipped_with_warning(self, caplog):
+        pm = ProteomeManager()
+        pm.sequences = {"P1": "MKTAYIAKQR"}
+        hit_df = pd.DataFrame({
+            "protein_name": ["P1"],
+            "PDB_ID": ["BADFORMAT"],
+            "PDB_code": [""],
+            "PDB_chain": [""],
+            "score": [0.95],
+        })
+        with patch.object(ProteomeManager, "search_pdb_sequence", return_value=hit_df), \
+             patch("virus_interactome.proteome_manager.Molecule") as mock_mol_cls:
+            with caplog.at_level(logging.WARNING):
+                result = pm.screen_proteome_against_pdb(score_cutoff=0.15)
+
+        mock_mol_cls.assert_not_called()
+        assert caplog.text
+        assert result.empty
+
+    def test_real_cif_entity_id_and_homo_oligomer_takes_single_chain(self):
+        """Real moleculekit CIF: selecting by segid and dict_key='chain' avoids concatenating homo-oligomer copies."""
         from moleculekit.molecule import Molecule as RealMolecule
 
         af3_cif = (
@@ -1322,10 +1343,12 @@ class TestScreenProteomeAgainstPdbContract:
             / "fold_adv5_pvi_protease_model_0.cif"
         )
         real_mol = RealMolecule(str(af3_cif))
-        entity_1_seq = real_mol.getSequence(dict_key="segid")["1"]
+        # Assign both chains to entity/segid '1' to simulate a multi-chain homo-oligomer entity
+        real_mol.set("segid", "1", "all")
+        chain_a_seq = real_mol.getSequence(dict_key="chain", sel="segid 1")["A"]
 
         pm = ProteomeManager()
-        pm.sequences = {"pVI": entity_1_seq[:30]}
+        pm.sequences = {"pVI": chain_a_seq}
         hit_df = pd.DataFrame({
             "protein_name": ["pVI"],
             "PDB_ID": ["TEST_1"],
@@ -1340,11 +1363,18 @@ class TestScreenProteomeAgainstPdbContract:
         assert len(result) == 1
         assert result.iloc[0]["PDB_chain"] == "1"
         assert result.iloc[0]["coverage"] == pytest.approx(100.0)
+        # Single-chain alignment gives 100% identity (would drop to ~55% if chains A+B were concatenated)
+        assert result.iloc[0]["identity"] == pytest.approx(100.0)
 
     def test_load_proteome_parse_error_preserves_prior_state(self, tmp_path):
         pm = ProteomeManager()
         pm.sequences = {"KEEP": "MKTAY"}
+        pm.invalid_sequences = {"OLD_BAD": "XXX"}
+        pm.high_similarity_pairs = [("KEEP", "KEEP", 1.0)]
         pm.identity_table = pd.DataFrame({"ORF1": ["KEEP"], "ORF2": ["KEEP"], "Identity": [1.0]})
+        pm.model_info_by_model = pd.DataFrame({"id": ["KEEP"], "ptm": [0.9]})
+        pm.model_info_by_orf = pd.DataFrame({"id": ["KEEP"], "ptm": [0.9]})
+        pm.orf_models = {"KEEP": ["/fake/m.cif"]}
         bad_fasta = tmp_path / "broken.fa"
         bad_fasta.write_text(">X\nMKTAY\n")
 
@@ -1353,8 +1383,12 @@ class TestScreenProteomeAgainstPdbContract:
                 pm.load_proteome(str(bad_fasta))
 
         assert pm.ids == ("KEEP",)
-        assert pm.identity_table is not None
-        assert len(pm.identity_table) == 1
+        assert pm.invalid_sequences == {"OLD_BAD": "XXX"}
+        assert pm.high_similarity_pairs == [("KEEP", "KEEP", 1.0)]
+        assert pm.identity_table is not None and len(pm.identity_table) == 1
+        assert pm.model_info_by_model is not None and len(pm.model_info_by_model) == 1
+        assert pm.model_info_by_orf is not None and len(pm.model_info_by_orf) == 1
+        assert pm.orf_models == {"KEEP": ["/fake/m.cif"]}
 
 
 class TestLoadModelInfoContract:
