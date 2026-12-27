@@ -46,8 +46,8 @@ class TestGetCandidateClustersConvention:
             "PPI": ["V__pol"],
             "path": ["/fake/V__pol.cif"],
             "cluster_id": [0],
-            "cluster_ratio": [13.5],
-            "x_len": [162], "y_len": [12],
+            "cluster_ratio": [14.64],
+            "x_len": [161], "y_len": [11],
             "x_min": [1007], "x_max": [1168],
             "y_min": [2], "y_max": [13],
         })
@@ -73,8 +73,8 @@ class TestGetCandidateClustersConvention:
             "PPI": ["E4_ORF3__pVI"],
             "path": ["/fake/E4_ORF3__pVI.cif"],
             "cluster_id": [0],
-            "cluster_ratio": [8.86],
-            "x_len": [7], "y_len": [62],
+            "cluster_ratio": [10.17],
+            "x_len": [6], "y_len": [61],
             "x_min": [231], "x_max": [237],
             "y_min": [48], "y_max": [109],
         })
@@ -718,6 +718,10 @@ class TestCreateChimeraSession:
 
         lines = (binder_dir / "pVI_peptide_binding.cxc").read_text().splitlines()
         sphere_lines = [l for l in lines if l.startswith("shape sphere")]
+        # Unclassified group (-1, sub-id 1) emitted zero spheres -> must not rename #4.1
+        assert "rename #4.1 Unclassified_Center_of_mass" not in lines
+        assert "rename #4.2 Cluster_1_Center_of_mass" in lines
+        assert "rename #4 Peptide_centers" in lines
         # Only the single finite peptide row (m0) emits a sphere; all-NaN and partial-NaN rows are skipped
         assert len(sphere_lines) == 1
         assert "1.0,2.0,3.0" in sphere_lines[0]

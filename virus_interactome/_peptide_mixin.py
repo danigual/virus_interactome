@@ -548,6 +548,7 @@ class _PeptidePipelineMixin:
                     for p in ppi_data["filtered_path"]
                 ]
 
+            any_sphere_overall = False
             for tmp_cluster in ppi_data["Cluster_info"].unique():
                 tmp_cluster = int(tmp_cluster)
                 current_sub_id = tmp_cluster + 2
@@ -561,6 +562,7 @@ class _PeptidePipelineMixin:
                     group_name = f"Cluster_{tmp_cluster + 1}"
 
                 models_in_cluster = ppi_data.loc[ppi_data["Cluster_info"] == tmp_cluster, :]
+                any_sphere_in_group = False
 
                 for i, (idx, row) in enumerate(models_in_cluster.iterrows()):
                     # Model ID hierarchy: #3.ClusterID.ModelIndex
@@ -585,15 +587,19 @@ class _PeptidePipelineMixin:
                             f'shape sphere name {model_name} radius 1 '
                             f'center {centroid_str} color "{color_str}" model {cen_id}\n'
                         )
+                        any_sphere_in_group = True
+                        any_sphere_overall = True
                 f.write(f"rename #3.{current_sub_id} {group_name}\n")
-                f.write(f"rename #4.{current_sub_id} {group_name}_Center_of_mass\n")
+                if any_sphere_in_group:
+                    f.write(f"rename #4.{current_sub_id} {group_name}_Center_of_mass\n")
 
             ## Final cleanup and save
             f.write("lighting depthCue false\n")
             f.write("rename #3 Peptides\n")
             f.write("hide #3/A cartoon\n")  # Hide the Binder chain in the aligned peptide models
             f.write("hide atoms\n")
-            f.write("rename #4 Peptide_centers\n")
+            if any_sphere_overall:
+                f.write("rename #4 Peptide_centers\n")
             f.write(f'save "{session_path}"\n')
             f.write("exit\n")
 

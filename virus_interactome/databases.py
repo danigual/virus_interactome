@@ -78,7 +78,8 @@ class DatabaseClient:
                         f"(e.g. list/set/tuple), got {type(values).__name__}."
                     )
                 allowed = {str(v).strip() for v in values}
-                df = df[df[col].str.strip().isin(allowed)]
+                df[col] = df[col].str.strip()
+                df = df[df[col].isin(allowed)]
             df = df.reset_index(drop=True)
 
         # Drop rows with empty protein IDs after filters (avoids ghost '' / 'nan' pairs)
