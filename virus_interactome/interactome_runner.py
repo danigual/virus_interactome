@@ -1,14 +1,26 @@
+import re
+import string
 import time
 import subprocess
 import logging
 import concurrent.futures
 import pandas as pd
-from typing import Dict, List, Optional, Any, Callable, Union
+from typing import Dict, List, Optional, Any, Callable, Set, Union
 from pathlib import Path
 
 from .utils import load_json, load_boltz_input, reorganize_colabfold_outputs
 
 logger = logging.getLogger(__name__)
+
+_AF3_ALLOWED_CHARS = frozenset(string.ascii_lowercase + string.digits + "_-.")
+_RANK_RE = re.compile(r"_rank_(\d+)")
+_MODE_ALIASES = {"boltz": "boltz2"}
+
+
+def _sanitise_af3_name(name: str) -> str:
+    """Mirror AlphaFold 3 ``folding_input.Input.sanitised_name()`` directory naming."""
+    lower_spaceless = name.lower().replace(" ", "_")
+    return "".join(c for c in lower_spaceless if c in _AF3_ALLOWED_CHARS)
 
 
 class InteractomeRunner:
@@ -48,12 +60,13 @@ class InteractomeRunner:
         """
 
 
-        self._available_modes = ["af3", "boltz2","colabfold"]
+        self._available_modes = ["af3", "boltz2", "colabfold"]
 
-        if mode not in self._available_modes:
+        mode_norm = _MODE_ALIASES.get(mode.lower(), mode.lower()) if isinstance(mode, str) else mode
+        if mode_norm not in self._available_modes:
             raise ValueError(f"Mode '{mode}' is invalid. Supported modes: {', '.join(self._available_modes)}")
-        
-        self.mode = mode
+
+        self.mode = mode_norm
 
         # Convert strings to Path objects for robust cross-platform handling
         self.input_dir = Path(path_of_inputs)
@@ -65,18 +78,17 @@ class InteractomeRunner:
         self.output_dir.mkdir(parents=True, exist_ok=True)
 
         # Detect Inputs based on Mode usage of pathlib.glob is safer than string concatenation glob()
-    
         if self.mode == "af3":
             self.inputs = list(self.input_dir.glob("*.json"))
-            
         elif self.mode == "boltz2":
             self.inputs = list(self.input_dir.glob("*.yaml"))
-
         elif self.mode == "colabfold":
             self.inputs = list(self.input_dir.glob("*.fasta"))
-
         else:
             self.inputs = []
+
+        # Map each discovered job/PPI name back to its actual source input file
+        self._job_to_input_file: Dict[str, Path] = {}
 
         # Detect Outputs. Assuming outputs are directories inside the output path
         self.outputs = [p for p in self.output_dir.glob("*") if p.is_dir()]
@@ -91,7 +103,7 @@ class InteractomeRunner:
             self.status = self.check_colabfold_run()
         else:
             self.status = self.check_run()
-        logger.info(f"Initialized Runner in '{mode}' mode. Found {len(self.inputs)} inputs.")
+        logger.info(f"Initialized Runner in '{self.mode}' mode. Found {len(self.inputs)} inputs.")
 
     def _parse_af3_job(self, input_json: Path)-> Dict[str, Any]:
         """
@@ -112,25 +124,24 @@ class InteractomeRunner:
         return load_boltz_input(str(input_yaml))
 
     
-    def check_run(self, expected_models : Optional[int] = None)-> pd.DataFrame:
+    def check_run(self, expected_models: Optional[int] = None) -> pd.DataFrame:
         """
         Scans input and output directories to audit the execution status.
 
-        This method determines the execution status based on the number of generated models.
-        It automatically adjusts expectations based on the engine (AF3 vs Boltz) if 
-        no specific threshold is provided.
+        Status rules:
+        - ``PENDING``: output directory does not exist yet (not started).
+        - ``FAILED``: output directory exists with 0 models (crashed before saving a
+          model, or an actively running job still computing its MSA).
+        - ``RUNNING``: ``0 < num_models < expected_models``.
+        - ``COMPLETED``: ``num_models >= expected_models``.
 
-        Args:
-            expected_models (Optional[int], optional): The number of models required
-                to mark a job as COMPLETED.
-                If None, defaults to 10 for 'af3' and 5 for 'boltz2'.
-                For monomer runs (``mode='single'``), pass the value explicitly:
-                ``expected_models=5`` (AF3) or ``expected_models=1`` (Boltz2).
-                Defaults to None.
-
-        Returns:
-            pd.DataFrame: A DataFrame sorted by status and complexity.
+        In ``colabfold`` mode, delegates directly to :meth:`check_colabfold_run`.
         """
+        if self.mode == "colabfold":
+            return self.check_colabfold_run(
+                expected_models=expected_models if expected_models is not None else 5
+            )
+
         # Dynamic Defaults Strategy
         if expected_models is None:
             if self.mode == "af3":
@@ -139,73 +150,69 @@ class InteractomeRunner:
                 expected_models = 5   # Standard for Boltz
             else:
                 expected_models = 5   # Fallback safe default
-        
+
         logger.debug(f"Checking run status with threshold: {expected_models} models per job.")
-        
+
         parse_job = self.parse_job_dictionary[self.mode]
         all_job_info = []
+        self._job_to_input_file = {}
 
         # Parse Inputs to build the "Expected" list
         for model_input in self.inputs:
-
-            # model_input is a Path object (from __init__)
             batch_jobs = parse_job(model_input)
-            # Handle single-job dict (get_af3_input saves a dict, not a list)
             if isinstance(batch_jobs, dict):
                 batch_jobs = [batch_jobs]
 
-            # AF3 might return multiple jobs in one JSON, Boltz usually one.
-
-            ## For each job we get: job_id, #proteins, #aa
             for tmp_job in batch_jobs:
-                
                 job_name = tmp_job.get("name", "Unknown")
                 sequences = tmp_job.get("sequences", [])
-                
+
                 n_chains = sum(
-                        seq.get("proteinChain", {}).get("count", 1) 
-                        for seq in sequences
-                    )
-                # Total Residues = Sequence Length * Copy Count
-                # (Previous code ignored stoichiometry in residue calc)
+                    seq.get("proteinChain", {}).get("count", 1)
+                    for seq in sequences
+                )
                 n_aa = sum(
-                        len(seq.get("proteinChain", {}).get("sequence", "")) * seq.get("proteinChain", {}).get("count", 1)
-                        for seq in sequences
-                    )
-                    
+                    len(seq.get("proteinChain", {}).get("sequence", ""))
+                    * seq.get("proteinChain", {}).get("count", 1)
+                    for seq in sequences
+                )
+
+                self._job_to_input_file[job_name] = model_input
                 all_job_info.append([job_name, n_chains, n_aa])
 
-        df = pd.DataFrame(all_job_info, columns = ["PPI", "num_chain", "num_aa"])
+        df = pd.DataFrame(all_job_info, columns=["PPI", "num_chain", "num_aa"])
 
-        # Check Outputs
+        # Check Outputs (with AF3 sanitised_name fallback on case-sensitive filesystems)
         num_models_list = []
+        dir_exists_list = []
         for job_name in df["PPI"]:
             job_output_dir = self.output_dir / job_name
-            if job_output_dir.exists():
-                count = len(list(job_output_dir.glob("*model*cif")))
-            else:
-                count = 0
+            if not job_output_dir.exists() and self.mode == "af3":
+                sanitised = _sanitise_af3_name(job_name)
+                candidate = self.output_dir / sanitised
+                if candidate.exists():
+                    job_output_dir = candidate
+
+            dir_exists = job_output_dir.exists()
+            count = len(list(job_output_dir.glob("*model*cif"))) if dir_exists else 0
+            dir_exists_list.append(dir_exists)
             num_models_list.append(count)
-        
+
         df["num_models"] = num_models_list
+        dir_exists_series = pd.Series(dir_exists_list, index=df.index, dtype=bool)
 
-        # Determine Status (Threshold Logic)
-        # Default to PENDING
+        # Determine Status: absent dir -> PENDING; existing dir w/ 0 models -> FAILED
         df["status"] = "PENDING"
-
-        #Replaced .mode() with explicit thresholds
-        df.loc[df["num_models"] >= expected_models, "status"] = "COMPLETED"
-        # RUNNING: > 0 but < expected
+        df.loc[dir_exists_series & (df["num_models"] == 0), "status"] = "FAILED"
         mask_running = (df["num_models"] > 0) & (df["num_models"] < expected_models)
         df.loc[mask_running, "status"] = "RUNNING"
-        # FAILED: 0 models (Not started or crashed)
-        df.loc[df["num_models"] == 0, "status"] = "FAILED"
+        df.loc[df["num_models"] >= expected_models, "status"] = "COMPLETED"
 
         # Sort
         custom_order = ['FAILED', 'RUNNING', 'PENDING', 'COMPLETED']
         df['status'] = pd.Categorical(df['status'], categories=custom_order, ordered=True)
         df.sort_values(by=['status', 'num_aa'], ascending=[True, False], inplace=True)
-        
+
         return df
     
     @staticmethod
@@ -232,7 +239,7 @@ class InteractomeRunner:
             cmd.append("--amber")
         if templates:
             cmd.append("--templates")
-        if use_gpu_relax:
+        if amber and use_gpu_relax:
             cmd.append("--use-gpu-relax")
         cmd.extend(extra_flags)
         return cmd
@@ -297,7 +304,11 @@ class InteractomeRunner:
         # Option to refresh the status before writing
         if update:
             logger.info("Updating status before saving...")
-            self.status = self.check_run()
+            self.status = (
+                self.check_colabfold_run()
+                if self.mode == "colabfold"
+                else self.check_run()
+            )
 
         # Determine the file path
         if file_name is None:
@@ -344,29 +355,41 @@ class InteractomeRunner:
         else:
             output_path = Path(output_path)
 
+        # In ColabFold CSV-batch mode there are no per-job FASTA files to copy
+        if self.mode == "colabfold" and not self.inputs:
+            logger.warning(
+                "write_missing_jobs in ColabFold mode requires per-job FASTA inputs; "
+                "CSV-batch mode has no individual FASTA files to copy."
+            )
+            return
+
         # Create directory 
         output_path.mkdir(parents=True, exist_ok=True)
         
-        # Determine Extension based on mode. In order to write missing jobs
-        # from AF3 or from Boltz.
-        file_ext = ".json" if self.mode == "af3" else ".yaml"
+        # Determine fallback extension based on mode
+        ext_map = {"af3": ".json", "boltz2": ".yaml", "colabfold": ".fasta"}
+        file_ext = ext_map.get(self.mode, ".yaml")
+        job_map = getattr(self, "_job_to_input_file", {})
 
         logger.info(f"Backing up {len(missing_jobs)} missing jobs to: {output_path}")
 
-        # Copy Loop
+        # Copy Loop (deduplicate shared source files such as multi-job AF3 batch JSONs)
+        copied_sources: Set[Path] = set()
         copied_count = 0
         for ppi_id in missing_jobs:
-            source_file = self.input_dir / f"{ppi_id}{file_ext}"
-            dest_file = output_path / f"{ppi_id}{file_ext}"
+            source_file = job_map.get(ppi_id) or (self.input_dir / f"{ppi_id}{file_ext}")
+            if source_file in copied_sources:
+                continue
+            dest_file = output_path / source_file.name
 
             if source_file.exists():
-                # copy2 preserves metadata (timestamps), which is better for traceability
                 shutil.copy2(source_file, dest_file)
+                copied_sources.add(source_file)
                 copied_count += 1
             else:
                 logger.error(f"Source file not found for job {ppi_id}: {source_file}")
 
-        logger.info(f"Successfully copied {copied_count}/{len(missing_jobs)} input files.")
+        logger.info(f"Successfully copied {copied_count} input file(s) for {len(missing_jobs)} missing job(s).")
 
     def run_colabfold_fastas(
     self,
@@ -420,6 +443,11 @@ class InteractomeRunner:
         List[dict]
             One entry per job: {'name', 'status', 'returncode', 'elapsed_s'}.
         """
+        if self.mode != "colabfold":
+            raise ValueError(
+                f"run_colabfold_fastas() requires mode='colabfold', got '{self.mode}'."
+            )
+
         self.status = self.check_colabfold_run()
         pending = self.status.loc[self.status["status"] != "COMPLETED", "PPI"].tolist()
 
@@ -454,6 +482,9 @@ class InteractomeRunner:
                 }
                 for future in concurrent.futures.as_completed(futures):
                     results.append(future.result())
+
+        if not dry_run:
+            self.status = self.check_colabfold_run()
 
         n_ok = sum(1 for r in results if r["returncode"] == 0)
         logger.info(f"[FASTA strategy] Done: {n_ok}/{len(results)} jobs succeeded.")
@@ -519,8 +550,11 @@ class InteractomeRunner:
         Warnings
         --------
         - No per-job resume: if the run is interrupted, completed jobs within
-        the CSV are not re-run (ColabFold skips existing outputs), but you
-        cannot easily restart from the middle.
+          the CSV are not re-run (ColabFold skips existing outputs via ``.done.txt``),
+          and flat outputs are only reorganized into per-job subdirectories when
+          ``colabfold_batch`` exits with return code 0 (so ``check_colabfold_run()``
+          sees per-job subdirectories after a clean run or an explicit call to
+          :func:`reorganize_colabfold_outputs`).
         - For fine-grained control, use run_colabfold_fastas instead.
         """
         csv_path = Path(csv_path)
@@ -558,11 +592,10 @@ class InteractomeRunner:
 
             if proc.returncode == 0:
                 logger.info(f"✓ Batch completed in {elapsed}s")
+                logger.info("Reorganizing ColabFold outputs...")
+                reorganize_colabfold_outputs(out_path)
             else:
                 logger.error(f"✗ Batch failed (rc={proc.returncode}). Log: {log_path}")
-
-            logger.info("Reorganizing ColabFold outputs...")
-            reorganize_colabfold_outputs(out_path)
 
             return {"status": status, "returncode": proc.returncode,
                     "elapsed_s": elapsed, "log_path": str(log_path)}
@@ -578,26 +611,35 @@ class InteractomeRunner:
         """
         Checks execution status for ColabFold jobs (works for both strategies).
 
-        Scans output_dir for subdirectories and counts ranked PDB files.
-        Compatible with both FASTA-per-job and CSV batch outputs since
-        ColabFold always writes to subfolder-per-job regardless of input format.
+        Scans output_dir for subdirectories and counts unique ranked PDB models
+        (deduplicating ``_unrelaxed_`` and ``_relaxed_`` files sharing the same
+        ``_rank_NNN`` token).
+
+        Status rules:
+        - ``PENDING``: output directory does not exist yet.
+        - ``FAILED``: output directory exists with 0 models (crashed, or an
+          actively running job still computing its MSA).
+        - ``RUNNING``: ``0 < num_models < expected_models``.
+        - ``COMPLETED``: ``num_models >= expected_models``.
 
         Parameters
         ----------
         expected_models : int, optional
-            Number of ranked PDB models expected per job. Defaults to 5.
+            Number of unique ranked PDB models expected per job. Defaults to 5.
 
         Returns
         -------
         pd.DataFrame
-            Columns: PPI, num_models, status (COMPLETED / RUNNING / FAILED).
+            Columns: PPI, num_models, status (COMPLETED / RUNNING / PENDING / FAILED).
         """
         rows = []
 
         # Determine job names: from FASTA inputs if available, else from output dirs
         if self.inputs:
+            self._job_to_input_file = {p.stem: p for p in self.inputs}
             job_names = [p.stem for p in self.inputs]
         else:
+            self._job_to_input_file = {}
             job_names = [p.name for p in self.output_dir.glob("*") if p.is_dir()]
 
         if not job_names:
@@ -606,17 +648,26 @@ class InteractomeRunner:
 
         for ppi_name in job_names:
             job_out = self.output_dir / ppi_name
+            dir_exists = job_out.exists()
 
-            if job_out.exists():
-                # Primary pattern: rank_001_alphafold2_multimer_v3_model_1_seed_000.pdb
-                pdb_count = len(list(job_out.glob("*rank_*_model_*.pdb")))
-                # Fallback: relaxed models
-                if pdb_count == 0:
+            if dir_exists:
+                pdb_files = list(job_out.glob("*.pdb"))
+                unique_ranks = {
+                    m.group(1)
+                    for p in pdb_files
+                    if (m := _RANK_RE.search(p.name)) is not None
+                }
+                if unique_ranks:
+                    pdb_count = len(unique_ranks)
+                else:
+                    # Fallback for non-rank relaxed PDB naming
                     pdb_count = len(list(job_out.glob("*relaxed*.pdb")))
             else:
                 pdb_count = 0
 
-            if pdb_count >= expected_models:
+            if not dir_exists:
+                status = "PENDING"
+            elif pdb_count >= expected_models:
                 status = "COMPLETED"
             elif pdb_count > 0:
                 status = "RUNNING"
@@ -634,6 +685,7 @@ class InteractomeRunner:
             f"ColabFold status — "
             f"COMPLETED: {(df.status == 'COMPLETED').sum()} | "
             f"RUNNING: {(df.status == 'RUNNING').sum()} | "
+            f"PENDING: {(df.status == 'PENDING').sum()} | "
             f"FAILED: {(df.status == 'FAILED').sum()}"
         )
         return df

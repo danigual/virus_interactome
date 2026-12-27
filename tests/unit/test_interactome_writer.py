@@ -1,14 +1,21 @@
 import csv
-import pytest
-from virus_interactome.writer import InteractomeWriter, PoolDesigner
-from virus_interactome import ProteomeManager
-import json, yaml
+import json
+import logging
+from pathlib import Path
+import re
 import warnings
 
+import pandas as pd
+import pytest
+import yaml
+
+from virus_interactome import ProteomeManager
 from virus_interactome.utils import load_boltz_input, load_json, load_yaml
+from virus_interactome.writer import InteractomeWriter, PoolDesigner
 
 AF3_THRESH = 5000
 BOLTZ_THRESH = 1600
+COLABFOLD_THRESH = 10000
 
 def test_af3_rejects_empty_list():
     with pytest.raises(ValueError):
@@ -157,6 +164,18 @@ class TestWriterInit:
         with pytest.raises(ValueError, match="proteome_b"):
             InteractomeWriter(str(dummy_fasta_path), 12345)
 
+    def test_init_with_path_objects(self, dummy_fasta_path):
+        p = Path(dummy_fasta_path)
+        w_intra = InteractomeWriter(p)
+        assert w_intra.mode == "intra"
+        assert w_intra.proteome_a is not None
+        assert w_intra.proteome_b is None
+
+        w_inter = InteractomeWriter(p, p)
+        assert w_inter.mode == "inter"
+        assert w_inter.proteome_a is not None
+        assert w_inter.proteome_b is not None
+
 
 # ---------------------------------------------------------------------------
 # generate_intra_pairs
@@ -269,6 +288,33 @@ class TestGenerateSingleRun:
         assert len(singles) == 1
         assert singles[0][0] == "Protein1_isoformB"
 
+    def test_source_both_yields_a_then_b_order(self, tmp_path):
+        fasta_a = tmp_path / "a.fasta"
+        fasta_b = tmp_path / "b.fasta"
+        fasta_a.write_text(">A1\nMKTAY\n>A2\nGVALS\n")
+        fasta_b.write_text(">B1\nLLKSD\n>B2\nMKQLQ\n")
+        w = InteractomeWriter(fasta_a, fasta_b)
+        singles = list(w.generate_single_run(source="both"))
+        ids = [pid for pid, _, _ in singles]
+        assert ids == ["A1", "A2", "B1", "B2"]
+
+    def test_empty_filter_lists_yield_zero(self, tmp_path):
+        fasta_a = tmp_path / "a.fasta"
+        fasta_b = tmp_path / "b.fasta"
+        fasta_a.write_text(">A1\nMKTAY\n>A2\nGVALS\n")
+        fasta_b.write_text(">B1\nLLKSD\n>B2\nMKQLQ\n")
+        w = InteractomeWriter(fasta_a, fasta_b)
+
+        assert list(w.generate_single_run(source="a", ids_a=[])) == []
+        assert list(w.generate_single_run(source="b", ids_b=[])) == []
+        assert list(w.generate_single_run(source="both", ids_a=[], ids_b=[])) == []
+
+        only_b = [pid for pid, _, _ in w.generate_single_run(source="both", ids_a=[], ids_b=["B1"])]
+        assert only_b == ["B1"]
+
+        only_a = [pid for pid, _, _ in w.generate_single_run(source="both", ids_a=["A2"], ids_b=[])]
+        assert only_a == ["A2"]
+
 
 # ---------------------------------------------------------------------------
 # write_interactome_jobs — additional coverage
@@ -296,16 +342,19 @@ class TestWriteInteractomeJobsExtended:
         assert len(metas) == 4  # 4 proteins × 1 stoichiometry
 
     def test_skip_over_threshold(self, dummy_fasta_path, tmp_path):
-        """Jobs exceeding residue threshold get warning in metadata."""
+        """Jobs exceeding residue threshold are skipped with empty file_path."""
         w = InteractomeWriter(str(dummy_fasta_path))
         metas = w.write_interactome_jobs(
             "af3", str(tmp_path), mode="intra_pairs",
             residue_threshold=10, skip_over_threshold=True,
         )
-        # All pairs with total_residues > 10 should have warning
+        # All pairs in dummy_fasta have total_residues > 10
+        assert len(metas) == 6
         for m in metas:
-            if m["total_residues"] > 10:
-                assert "Skipped" in m["warnings"] or "exceed" in m["warnings"]
+            assert m["total_residues"] > 10
+            assert m["warnings"].startswith(f"Skipped: total residues {m['total_residues']} exceed 10")
+            assert m["file_path"] == ""
+        assert list(tmp_path.glob("*.json")) == []
 
     def test_generate_intra_pairs_no_proteome_raises(self):
         """generate_intra_pairs raises when proteome_a is None."""
@@ -589,6 +638,11 @@ class TestPoolDesigner:
         pools2 = PoolDesigner(small_proteome, token_limit=1000, seed=42).design_pools()
         assert pools1 == pools2
 
+    @pytest.mark.parametrize("bad_limit", [0, -5])
+    def test_non_positive_token_limit_raises(self, small_proteome, bad_limit):
+        with pytest.raises(ValueError):
+            PoolDesigner(small_proteome, token_limit=bad_limit)
+
 
 # ── InteractomeWriter.write_pooled_jobs ───────────────────────────────────────
 
@@ -658,3 +712,358 @@ class TestWritePooledJobs:
         ids = [m["pool_id"] for m in metas]
         expected = [f"pool_{i:04d}" for i in range(len(metas))]
         assert ids == expected
+
+    @pytest.mark.parametrize("bad_limit", [0, -10])
+    def test_non_positive_token_limit_raises(self, dummy_fasta_path, tmp_path, bad_limit):
+        w = InteractomeWriter(str(dummy_fasta_path))
+        with pytest.raises(ValueError):
+            w.write_pooled_jobs("colabfold", str(tmp_path), token_limit=bad_limit)
+
+    def test_comma_in_protein_id_raises(self, tmp_path):
+        fasta = tmp_path / "comma.fasta"
+        fasta.write_text(">Prot,1\nMKTAY\n>Prot2\nGVALS\n")
+        w = InteractomeWriter(fasta)
+        if not any("," in pid for pid in w.proteome_a.sequences):
+            w.proteome_a.sequences["Prot,1"] = "MKTAY"
+        with pytest.raises(ValueError):
+            w.write_pooled_jobs("colabfold", str(tmp_path / "out"), token_limit=1000)
+
+    def test_inter_mode_logs_warning(self, dummy_fasta_path, tmp_path, caplog):
+        w = InteractomeWriter(str(dummy_fasta_path), str(dummy_fasta_path))
+        with caplog.at_level(logging.WARNING, logger="virus_interactome.writer"):
+            w.write_pooled_jobs("colabfold", str(tmp_path), token_limit=1000)
+        assert any(
+            r.levelno >= logging.WARNING
+            and ("inter" in r.message.lower() or "proteome_a" in r.message.lower())
+            for r in caplog.records
+        )
+
+    def test_pool_exceeding_26_proteins_logs_warning(self, tmp_path, caplog):
+        fasta = tmp_path / "many.fasta"
+        lines = [f">P{i:02d}\nMKTAY\n" for i in range(27)]
+        fasta.write_text("".join(lines))
+        w = InteractomeWriter(fasta)
+        with caplog.at_level(logging.WARNING, logger="virus_interactome.writer"):
+            metas = w.write_pooled_jobs("colabfold", str(tmp_path / "out"), token_limit=1000)
+        assert any(m["n_proteins"] > 26 for m in metas)
+        assert any(
+            r.levelno >= logging.WARNING and ("26" in r.message or "chain" in r.message.lower())
+            for r in caplog.records
+        )
+
+
+# ---------------------------------------------------------------------------
+# Engine normalization, over-threshold behavior, ID filters, duplicate names,
+# and ColabFold input validation (Block 4B-2 Contract)
+# ---------------------------------------------------------------------------
+
+class TestEngineNormalization:
+    @pytest.mark.parametrize("raw_engine,expected_engine,ext", [
+        ("boltz", "boltz2", ".yaml"),
+        ("BOLTZ", "boltz2", ".yaml"),
+        ("Boltz2", "boltz2", ".yaml"),
+        ("AF3", "af3", ".json"),
+        ("ColabFold", "colabfold", ".csv"),
+    ])
+    def test_case_insensitive_and_boltz_alias(
+        self, dummy_fasta_path, tmp_path, raw_engine, expected_engine, ext,
+    ):
+        w = InteractomeWriter(str(dummy_fasta_path))
+        metas = w.write_interactome_jobs(raw_engine, str(tmp_path), mode="single")
+        assert len(metas) == 4
+        assert all(m["engine"] == expected_engine for m in metas)
+        if expected_engine == "colabfold":
+            assert (tmp_path / "colabfold_input.csv").exists()
+        else:
+            assert len(list(tmp_path.glob(f"*{ext}"))) == 4
+
+
+class TestOverThresholdBehavior:
+    @pytest.fixture
+    def mixed_length_fasta(self, tmp_path):
+        """3 proteins: Short1(4 aa) + Short2(4 aa) = 8 <= 10; pairs with Long(10 aa) = 14 > 10."""
+        fasta = tmp_path / "mixed.fasta"
+        fasta.write_text(
+            ">Short1\nACDE\n"
+            ">Short2\nGGGG\n"
+            ">Long\nMKTAYIAKQR\n"
+        )
+        return fasta
+
+    @pytest.mark.parametrize("engine", ["af3", "boltz2", "colabfold"])
+    def test_over_threshold_default_writes_with_warning_not_skipped(
+        self, mixed_length_fasta, tmp_path, engine,
+    ):
+        w = InteractomeWriter(mixed_length_fasta)
+        out = tmp_path / f"out_{engine}_keep"
+        metas = w.write_interactome_jobs(
+            engine, str(out), mode="intra_pairs",
+            residue_threshold=10, skip_over_threshold=False,
+        )
+        assert len(metas) == 3  # 1 under threshold, 2 over threshold
+
+        under = [m for m in metas if m["total_residues"] <= 10]
+        over = [m for m in metas if m["total_residues"] > 10]
+        assert len(under) == 1
+        assert len(over) == 2
+
+        for m in under:
+            assert m["warnings"] == ""
+            assert m["file_path"] != ""
+            assert Path(m["file_path"]).exists()
+
+        for m in over:
+            assert m["file_path"] != ""
+            assert Path(m["file_path"]).exists()
+            assert m["warnings"] == f"Warning: total residues {m['total_residues']} exceed 10"
+            assert "Skipped:" not in m["warnings"]
+
+        if engine == "af3":
+            assert len(list(out.glob("*.json"))) == 3
+        elif engine == "boltz2":
+            assert len(list(out.glob("*.yaml"))) == 3
+        else:
+            df = pd.read_csv(out / "colabfold_input.csv")
+            assert len(df) == 3
+
+        # Verify index.csv on disk mirrors warnings and non-empty file_path
+        with open(out / "index.csv", newline="", encoding="utf-8") as fh:
+            idx_rows = {row["name"]: row for row in csv.DictReader(fh)}
+        assert len(idx_rows) == 3
+        for m in metas:
+            row = idx_rows[m["name"]]
+            assert row["warnings"] == m["warnings"]
+            assert row["file_path"] == m["file_path"]
+            assert row["file_path"] != ""
+            assert Path(row["file_path"]).exists()
+
+    @pytest.mark.parametrize("engine", ["af3", "boltz2", "colabfold"])
+    def test_over_threshold_skip_true_omits_output_and_clears_file_path(
+        self, mixed_length_fasta, tmp_path, engine, caplog,
+    ):
+        w = InteractomeWriter(mixed_length_fasta)
+        out = tmp_path / f"out_{engine}_skip"
+        with caplog.at_level(logging.INFO, logger="virus_interactome.writer"):
+            metas = w.write_interactome_jobs(
+                engine, str(out), mode="intra_pairs",
+                residue_threshold=10, skip_over_threshold=True,
+            )
+        assert len(metas) == 3
+
+        under = [m for m in metas if m["total_residues"] <= 10]
+        over = [m for m in metas if m["total_residues"] > 10]
+        assert len(under) == 1
+        assert len(over) == 2
+
+        for m in under:
+            assert m["warnings"] == ""
+            assert m["file_path"] != ""
+            assert Path(m["file_path"]).exists()
+
+        for m in over:
+            assert m["file_path"] == ""
+            assert m["warnings"].startswith(f"Skipped: total residues {m['total_residues']} exceed 10")
+
+        if engine == "af3":
+            written = list(out.glob("*.json"))
+            assert len(written) == 1
+            assert written[0] == Path(under[0]["file_path"])
+        elif engine == "boltz2":
+            written = list(out.glob("*.yaml"))
+            assert len(written) == 1
+            assert written[0] == Path(under[0]["file_path"])
+        else:
+            df = pd.read_csv(out / "colabfold_input.csv")
+            assert len(df) == 1
+            assert set(df["id"]) == {under[0]["name"]}
+            # Log message must report actual written rows (1), NOT total metas (3)
+            info_msgs = [r.message for r in caplog.records if r.levelno == logging.INFO]
+            assert any(
+                re.search(r"(?:written|wrote)\s+1\b", msg, re.IGNORECASE)
+                for msg in info_msgs
+            ), f"Expected written count 1 in INFO logs, got: {info_msgs}"
+            assert not any(
+                re.search(r"(?:written|wrote)\s+3\b", msg, re.IGNORECASE)
+                for msg in info_msgs
+            ), f"Logged total metas (3) instead of written rows (1): {info_msgs}"
+
+        # Verify index.csv written to disk has exact warnings and empty file_path for skipped rows
+        with open(out / "index.csv", newline="", encoding="utf-8") as fh:
+            idx_rows = {row["name"]: row for row in csv.DictReader(fh)}
+        assert len(idx_rows) == 3
+        for m in under:
+            row = idx_rows[m["name"]]
+            assert row["warnings"] == ""
+            assert row["file_path"] == m["file_path"]
+            assert Path(row["file_path"]).exists()
+        for m in over:
+            row = idx_rows[m["name"]]
+            assert row["file_path"] == ""
+            assert row["warnings"] == m["warnings"]
+            assert row["warnings"].startswith(f"Skipped: total residues {m['total_residues']} exceed 10")
+
+
+class TestIdsFilterSemantics:
+    @pytest.fixture
+    def two_proteomes(self, tmp_path):
+        fasta_a = tmp_path / "prot_a.fasta"
+        fasta_b = tmp_path / "prot_b.fasta"
+        fasta_a.write_text(">A1\nMKTAY\n>A2\nGVALS\n>A3\nACDEF\n")
+        fasta_b.write_text(">B1\nLLKSD\n>B2\nMKQLQ\n")
+        return fasta_a, fasta_b
+
+    def test_intra_pairs_empty_ids_a_yields_zero(self, two_proteomes, tmp_path):
+        fasta_a, _ = two_proteomes
+        w = InteractomeWriter(fasta_a)
+        metas = w.write_interactome_jobs("af3", str(tmp_path), mode="intra_pairs", ids_a=[])
+        assert metas == []
+        assert list(tmp_path.glob("*.json")) == []
+
+    def test_inter_pairs_filters_and_empty_lists(self, two_proteomes, tmp_path):
+        fasta_a, fasta_b = two_proteomes
+        w = InteractomeWriter(fasta_a, fasta_b)
+
+        m_a = w.write_interactome_jobs(
+            "af3", str(tmp_path / "only_a"), mode="inter_pairs", ids_a=["A1"],
+        )
+        assert len(m_a) == 2
+        assert {m["idA"] for m in m_a} == {"A1"}
+        assert {m["idB"] for m in m_a} == {"B1", "B2"}
+
+        m_b = w.write_interactome_jobs(
+            "af3", str(tmp_path / "only_b"), mode="inter_pairs", ids_b=["B2"],
+        )
+        assert len(m_b) == 3
+        assert {m["idA"] for m in m_b} == {"A1", "A2", "A3"}
+        assert {m["idB"] for m in m_b} == {"B2"}
+
+        m_both = w.write_interactome_jobs(
+            "af3", str(tmp_path / "both"), mode="inter_pairs",
+            ids_a=["A1", "A3"], ids_b=["B1"],
+        )
+        assert len(m_both) == 2
+        assert {(m["idA"], m["idB"]) for m in m_both} == {("A1", "B1"), ("A3", "B1")}
+
+        assert w.write_interactome_jobs(
+            "af3", str(tmp_path / "empty_a"), mode="inter_pairs", ids_a=[],
+        ) == []
+        assert w.write_interactome_jobs(
+            "af3", str(tmp_path / "empty_b"), mode="inter_pairs", ids_b=[],
+        ) == []
+
+    def test_homomers_filters_and_empty_list(self, two_proteomes, tmp_path):
+        fasta_a, _ = two_proteomes
+        w = InteractomeWriter(fasta_a)
+
+        m_sub = w.write_interactome_jobs(
+            "af3", str(tmp_path / "sub"), mode="homomers", nmin=2, nmax=3, ids_a=["A2"],
+        )
+        assert len(m_sub) == 2
+        assert {m["idA"] for m in m_sub} == {"A2"}
+
+        m_empty = w.write_interactome_jobs(
+            "af3", str(tmp_path / "empty"), mode="homomers", nmin=2, nmax=3, ids_a=[],
+        )
+        assert m_empty == []
+
+    def test_single_mode_write_jobs_empty_lists(self, two_proteomes, tmp_path):
+        fasta_a, fasta_b = two_proteomes
+        w_intra = InteractomeWriter(fasta_a)
+        assert w_intra.write_interactome_jobs(
+            "af3", str(tmp_path / "intra_empty"), mode="single", ids_a=[],
+        ) == []
+
+        w_inter = InteractomeWriter(fasta_a, fasta_b)
+        m_only_b = w_inter.write_interactome_jobs(
+            "af3", str(tmp_path / "inter_empty_a"), mode="single", ids_a=[], ids_b=["B2"],
+        )
+        assert [m["idA"] for m in m_only_b] == ["B2"]
+
+        m_only_a = w_inter.write_interactome_jobs(
+            "af3", str(tmp_path / "inter_empty_b"), mode="single", ids_a=["A1"], ids_b=[],
+        )
+        assert [m["idA"] for m in m_only_a] == ["A1"]
+
+
+class TestDuplicateJobNameWarning:
+    @pytest.mark.parametrize("engine", ["af3", "boltz2", "colabfold"])
+    def test_inter_single_shared_ids_logs_warning(self, tmp_path, caplog, engine):
+        fasta_a = tmp_path / "a.fasta"
+        fasta_b = tmp_path / "b.fasta"
+        fasta_a.write_text(">SharedProt\nMKTAY\n>UniqueA\nGVALS\n")
+        fasta_b.write_text(">SharedProt\nLLKSD\n>UniqueB\nMKQLQ\n")
+        w = InteractomeWriter(fasta_a, fasta_b)
+        with caplog.at_level(logging.WARNING, logger="virus_interactome.writer"):
+            w.write_interactome_jobs(engine, str(tmp_path / f"out_{engine}"), mode="single")
+        assert any(
+            r.levelno >= logging.WARNING
+            and (
+                "SharedProt" in r.message
+                or "duplicate" in r.message.lower()
+                or "collid" in r.message.lower()
+            )
+            for r in caplog.records
+        )
+
+
+class TestColabfoldValidation:
+    def test_get_colabfold_input_happy_path_no_save(self):
+        seqs = [("A", "ACDE", 1), ("B", "GGGG", 2)]
+        seq_str = InteractomeWriter.get_colabfold_input(seqs)
+        assert seq_str == "ACDE:GGGG:GGGG"
+
+    def test_get_colabfold_input_writes_fasta_keyword_and_positional(self, tmp_path):
+        seqs = [("A", "ACDE", 1), ("B", "GGGG", 2)]
+        kw_path = tmp_path / "kw.fasta"
+        pos_path = tmp_path / "pos.fasta"
+
+        res_kw = InteractomeWriter.get_colabfold_input(seqs, save_path=str(kw_path))
+        res_pos = InteractomeWriter.get_colabfold_input(seqs, str(pos_path))
+
+        assert res_kw == "ACDE:GGGG:GGGG"
+        assert res_pos == "ACDE:GGGG:GGGG"
+        assert kw_path.exists()
+        assert pos_path.exists()
+        assert "ACDE:GGGG:GGGG" in kw_path.read_text(encoding="utf-8")
+        assert "ACDE:GGGG:GGGG" in pos_path.read_text(encoding="utf-8")
+
+    def test_get_colabfold_input_threshold_warning(self):
+        long_seq = "A" * (COLABFOLD_THRESH // 2 + 10)
+        seqs = [("A", long_seq, 2)]
+        with warnings.catch_warnings(record=True) as w:
+            warnings.simplefilter("always")
+            InteractomeWriter.get_colabfold_input(seqs)
+            assert any("exceed" in str(x.message).lower() for x in w)
+
+        with warnings.catch_warnings(record=True) as w_custom:
+            warnings.simplefilter("always")
+            InteractomeWriter.get_colabfold_input([("A", "ACDEFGHIKL", 1)], residue_threshold=5)
+            assert any("exceed" in str(x.message).lower() for x in w_custom)
+
+    def test_get_colabfold_input_rejects_empty_list(self):
+        with pytest.raises(ValueError, match="Invalid input for ColabFold"):
+            InteractomeWriter.get_colabfold_input([])
+
+    def test_get_colabfold_input_rejects_count_less_than_one(self):
+        with pytest.raises(ValueError, match="Invalid input for ColabFold"):
+            InteractomeWriter.get_colabfold_input([("A", "ACDE", 0)])
+
+    def test_get_colabfold_input_rejects_invalid_aa(self):
+        with pytest.raises(ValueError, match="Invalid input for ColabFold"):
+            InteractomeWriter.get_colabfold_input([("A", "ACD*E", 1)])
+
+    def test_colabfold_csv_rejects_zero_count_in_counts_map(self, dummy_fasta_path, tmp_path):
+        w = InteractomeWriter(str(dummy_fasta_path))
+        first_id = next(iter(w.proteome_a.sequences))
+        with pytest.raises(ValueError, match="Invalid input for ColabFold"):
+            w.write_interactome_jobs(
+                "colabfold", str(tmp_path), mode="intra_pairs",
+                counts_map={first_id: 0},
+            )
+
+    def test_colabfold_csv_rejects_invalid_sequence_in_proteome(self, dummy_fasta_path, tmp_path):
+        w = InteractomeWriter(str(dummy_fasta_path))
+        first_id = next(iter(w.proteome_a.sequences))
+        w.proteome_a.sequences[first_id] = "ACD*E"
+        with pytest.raises(ValueError, match="Invalid input for ColabFold"):
+            w.write_interactome_jobs("colabfold", str(tmp_path), mode="single")

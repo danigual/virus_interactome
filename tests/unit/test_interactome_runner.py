@@ -1,11 +1,17 @@
 """Phase 7 — InteractomeRunner tests using mock filesystem structures."""
 
 import json
-import pytest
-import pandas as pd
-import yaml
+import logging
 from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pandas as pd
+import pytest
+import yaml
+
+import virus_interactome.interactome_runner as runner_mod
 from virus_interactome.interactome_runner import InteractomeRunner
+from virus_interactome.writer import InteractomeWriter
 
 
 # ---------------------------------------------------------------------------
@@ -132,18 +138,47 @@ class TestRunnerInit:
         InteractomeRunner(str(inp), str(out), mode="af3")
         assert out.exists()
 
+    @pytest.mark.parametrize("raw_mode,expected_mode", [
+        ("AF3", "af3"),
+        ("boltz", "boltz2"),
+        ("BOLTZ", "boltz2"),
+        ("Boltz2", "boltz2"),
+        ("ColabFold", "colabfold"),
+    ])
+    def test_case_insensitive_mode_and_boltz_alias(
+        self, af3_dirs, boltz_dirs, colabfold_dirs, raw_mode, expected_mode,
+    ):
+        dirs = {"af3": af3_dirs, "boltz2": boltz_dirs, "colabfold": colabfold_dirs}[expected_mode]
+        inp, out = dirs
+        runner = InteractomeRunner(str(inp), str(out), mode=raw_mode)
+        assert runner.mode == expected_mode
+
 
 # ---------------------------------------------------------------------------
 # check_run — AF3
 # ---------------------------------------------------------------------------
 
 class TestCheckRunAF3:
-    def test_all_failed_no_outputs(self, af3_dirs):
+    def test_all_pending_no_outputs(self, af3_dirs):
         inp, out = af3_dirs
         runner = InteractomeRunner(str(inp), str(out), mode="af3")
         df = runner.status
         assert len(df) == 2
-        assert (df["status"] == "FAILED").all()
+        assert (df["status"] == "PENDING").all()
+        assert (df["num_models"] == 0).all()
+
+    def test_empty_output_dir_is_failed(self, af3_dirs):
+        inp, out = af3_dirs
+        (out / "ProtA__ProtB").mkdir(parents=True)  # exists, 0 CIFs -> FAILED
+        # ProtC__ProtD dir does not exist -> PENDING
+        runner = InteractomeRunner(str(inp), str(out), mode="af3")
+        df = runner.status
+        row_ab = df[df["PPI"] == "ProtA__ProtB"].iloc[0]
+        row_cd = df[df["PPI"] == "ProtC__ProtD"].iloc[0]
+        assert row_ab["status"] == "FAILED"
+        assert row_ab["num_models"] == 0
+        assert row_cd["status"] == "PENDING"
+        assert row_cd["num_models"] == 0
 
     def test_all_completed(self, af3_dirs):
         inp, out = af3_dirs
@@ -167,13 +202,13 @@ class TestCheckRunAF3:
         inp, out = af3_dirs
         out.mkdir(parents=True, exist_ok=True)
         _make_cif_outputs(out, "ProtA__ProtB", 10)  # COMPLETED
-        # ProtC__ProtD has no output → FAILED
+        # ProtC__ProtD has no output dir → PENDING
         runner = InteractomeRunner(str(inp), str(out), mode="af3")
         df = runner.status
         completed = df[df["status"] == "COMPLETED"]
-        failed = df[df["status"] == "FAILED"]
+        pending = df[df["status"] == "PENDING"]
         assert len(completed) == 1
-        assert len(failed) == 1
+        assert len(pending) == 1
 
     def test_custom_expected_models(self, af3_dirs):
         inp, out = af3_dirs
@@ -201,10 +236,56 @@ class TestCheckRunAF3:
         _make_cif_outputs(out, "ProtA__ProtB", 10)
         runner = InteractomeRunner(str(inp), str(out), mode="af3")
         df = runner.status
-        # FAILED should come before COMPLETED
+        # PENDING should come before COMPLETED
         statuses = df["status"].tolist()
-        assert statuses[0] == "FAILED"
+        assert statuses[0] == "PENDING"
         assert statuses[-1] == "COMPLETED"
+
+    def test_four_state_categorical_sorting(self, tmp_path):
+        inp = tmp_path / "af3_in"
+        out = tmp_path / "af3_out"
+        inp.mkdir()
+        _write_af3_job(inp, "Job_Completed", SEQS_AB)
+        _write_af3_job(inp, "Job_Pending", SEQS_AB)
+        _write_af3_job(inp, "Job_Running", SEQS_AB)
+        _write_af3_job(inp, "Job_Failed", SEQS_AB)
+
+        _make_cif_outputs(out, "Job_Completed", 10)
+        _make_cif_outputs(out, "Job_Running", 4)
+        (out / "Job_Failed").mkdir(parents=True)
+        # Job_Pending output dir intentionally absent
+
+        runner = InteractomeRunner(str(inp), str(out), mode="af3")
+        assert runner.status["status"].tolist() == [
+            "FAILED", "RUNNING", "PENDING", "COMPLETED",
+        ]
+
+    def test_af3_sanitised_name_fallback_on_linux(self, tmp_path):
+        inp = tmp_path / "af3_in"
+        out = tmp_path / "af3_out"
+        inp.mkdir()
+        jobs = [
+            ("AdV5_E1A E1B/19K", "adv5_e1a_e1b19k", 10, "COMPLETED"),
+            ("AdV5_Hexon (Chain A)", "adv5_hexon_chain_a", 4, "RUNNING"),
+            ("AdV5_pIX-1.2/Knob", "adv5_pix-1.2knob", 0, "FAILED"),
+            ("AdV5_Penton Base", None, 0, "PENDING"),
+        ]
+        for idx, (job_name, san_dir, n_cifs, _) in enumerate(jobs):
+            (inp / f"af3_special_{idx}.json").write_text(
+                json.dumps({"name": job_name, "sequences": SEQS_AB})
+            )
+            if san_dir is not None:
+                if n_cifs > 0:
+                    _make_cif_outputs(out, san_dir, n_cifs)
+                else:
+                    (out / san_dir).mkdir(parents=True, exist_ok=True)
+
+        runner = InteractomeRunner(str(inp), str(out), mode="af3")
+        df = runner.status
+        for job_name, _, expected_models, expected_status in jobs:
+            row = df[df["PPI"] == job_name].iloc[0]
+            assert row["status"] == expected_status, f"{job_name}: expected {expected_status}, got {row['status']}"
+            assert row["num_models"] == expected_models
 
 
 # ---------------------------------------------------------------------------
@@ -221,10 +302,18 @@ class TestCheckRunBoltz:
         df = runner.status
         assert (df["status"] == "COMPLETED").all()
 
-    def test_all_failed_boltz(self, boltz_dirs):
+    def test_all_pending_boltz(self, boltz_dirs):
         inp, out = boltz_dirs
         runner = InteractomeRunner(str(inp), str(out), mode="boltz2")
-        assert (runner.status["status"] == "FAILED").all()
+        assert (runner.status["status"] == "PENDING").all()
+
+    def test_empty_output_dir_is_failed_boltz(self, boltz_dirs):
+        inp, out = boltz_dirs
+        (out / "ProtA__ProtB").mkdir(parents=True)
+        runner = InteractomeRunner(str(inp), str(out), mode="boltz2")
+        df = runner.status
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "FAILED"
+        assert df.loc[df["PPI"] == "ProtC__ProtD", "status"].iloc[0] == "PENDING"
 
 
 # ---------------------------------------------------------------------------
@@ -241,10 +330,19 @@ class TestCheckColabfoldRun:
         df = runner.status
         assert (df["status"] == "COMPLETED").all()
 
-    def test_all_failed(self, colabfold_dirs):
+    def test_all_pending(self, colabfold_dirs):
         inp, out = colabfold_dirs
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
-        assert (runner.status["status"] == "FAILED").all()
+        assert (runner.status["status"] == "PENDING").all()
+
+    def test_empty_output_dir_is_failed(self, colabfold_dirs):
+        inp, out = colabfold_dirs
+        (out / "ProtA__ProtB").mkdir(parents=True)
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        df = runner.status
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "FAILED"
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "num_models"].iloc[0] == 0
+        assert df.loc[df["PPI"] == "ProtC__ProtD", "status"].iloc[0] == "PENDING"
 
     def test_partial_running(self, colabfold_dirs):
         inp, out = colabfold_dirs
@@ -253,6 +351,68 @@ class TestCheckColabfoldRun:
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
         df = runner.status
         row = df[df["PPI"] == "ProtA__ProtB"].iloc[0]
+        assert row["status"] == "RUNNING"
+
+    def test_four_state_categorical_sorting_colabfold(self, tmp_path):
+        inp = tmp_path / "cf_in"
+        out = tmp_path / "cf_out"
+        inp.mkdir()
+        for name in ("Job_Completed", "Job_Pending", "Job_Running", "Job_Failed"):
+            (inp / f"{name}.fasta").write_text(f">{name}\nMKTAY:GVALS\n")
+
+        _make_pdb_outputs(out, "Job_Completed", 5)
+        _make_pdb_outputs(out, "Job_Running", 2)
+        (out / "Job_Failed").mkdir(parents=True)
+
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        assert runner.status["status"].tolist() == [
+            "FAILED", "RUNNING", "PENDING", "COMPLETED",
+        ]
+
+    def test_check_run_delegates_to_colabfold(self, colabfold_dirs):
+        inp, out = colabfold_dirs
+        _make_pdb_outputs(out, "ProtA__ProtB", 5)
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        df = runner.check_run()
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "COMPLETED"
+        assert df.loc[df["PPI"] == "ProtC__ProtD", "status"].iloc[0] == "PENDING"
+
+        df_custom = runner.check_run(expected_models=6)
+        assert df_custom.loc[df_custom["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "RUNNING"
+
+    def test_one_based_ranks_completed(self, colabfold_dirs):
+        inp, out = colabfold_dirs
+        job_dir = out / "ProtA__ProtB"
+        job_dir.mkdir(parents=True)
+        for rank in range(1, 6):
+            (
+                job_dir
+                / f"ProtA__ProtB_unrelaxed_rank_{rank:03d}_alphafold2_multimer_v3_model_{rank}_seed_000.pdb"
+            ).touch()
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        row = runner.status[runner.status["PPI"] == "ProtA__ProtB"].iloc[0]
+        assert row["num_models"] == 5
+        assert row["status"] == "COMPLETED"
+
+    def test_deduplicates_unrelaxed_and_relaxed_by_rank(self, colabfold_dirs):
+        """3 unrelaxed + 2 relaxed = 5 PDB files, but only 3 unique ranks -> RUNNING."""
+        inp, out = colabfold_dirs
+        job_dir = out / "ProtA__ProtB"
+        job_dir.mkdir(parents=True)
+        for rank in (1, 2, 3):
+            (
+                job_dir
+                / f"ProtA__ProtB_unrelaxed_rank_{rank:03d}_alphafold2_multimer_v3_model_{rank}_seed_000.pdb"
+            ).touch()
+        for rank in (1, 2):
+            (
+                job_dir
+                / f"ProtA__ProtB_relaxed_rank_{rank:03d}_alphafold2_multimer_v3_model_{rank}_seed_000.pdb"
+            ).touch()
+
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        row = runner.status[runner.status["PPI"] == "ProtA__ProtB"].iloc[0]
+        assert row["num_models"] == 3
         assert row["status"] == "RUNNING"
 
     def test_no_inputs_uses_output_dirs(self, tmp_path):
@@ -296,13 +456,38 @@ class TestWriteStatus:
         inp, out = af3_dirs
         out.mkdir(parents=True, exist_ok=True)
         runner = InteractomeRunner(str(inp), str(out), mode="af3")
-        assert (runner.status["status"] == "FAILED").all()
+        assert (runner.status["status"] == "PENDING").all()
         # Now add outputs and update
         _make_cif_outputs(out, "ProtA__ProtB", 10)
         runner.write_status(update=True)
         csv_path = inp / "JOB_STATUS.csv"
         df = pd.read_csv(csv_path)
         assert (df.loc[df["PPI"] == "ProtA__ProtB", "status"] == "COMPLETED").all()
+
+    def test_update_flag_colabfold(self, colabfold_dirs):
+        inp, out = colabfold_dirs
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        assert (runner.status["status"] == "PENDING").all()
+        _make_pdb_outputs(out, "ProtA__ProtB", 5)
+        runner.write_status(update=True)
+        csv_path = inp / "JOB_STATUS.csv"
+        assert csv_path.exists()
+        df = pd.read_csv(csv_path)
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "COMPLETED"
+        assert df.loc[df["PPI"] == "ProtC__ProtD", "status"].iloc[0] == "PENDING"
+
+    def test_update_flag_boltz_alias_with_path(self, boltz_dirs, tmp_path):
+        inp, out = boltz_dirs
+        runner = InteractomeRunner(str(inp), str(out), mode="boltz")
+        assert runner.mode == "boltz2"
+        assert (runner.status["status"] == "PENDING").all()
+        _make_cif_outputs(out, "ProtA__ProtB", 5)
+        custom_csv = tmp_path / "boltz_alias_status.csv"  # Path object, not str
+        runner.write_status(file_name=custom_csv, update=True)
+        assert custom_csv.exists()
+        df = pd.read_csv(custom_csv)
+        assert df.loc[df["PPI"] == "ProtA__ProtB", "status"].iloc[0] == "COMPLETED"
+        assert df.loc[df["PPI"] == "ProtC__ProtD", "status"].iloc[0] == "PENDING"
 
 
 # ---------------------------------------------------------------------------
@@ -317,7 +502,7 @@ class TestWriteMissingJobs:
         runner.write_missing_jobs()
         assert missing_dir.exists()
         copied = list(missing_dir.glob("*.json"))
-        assert len(copied) == 2  # Both jobs are FAILED
+        assert len(copied) == 2  # Both jobs are PENDING
 
     def test_copies_to_custom_path(self, af3_dirs, tmp_path):
         inp, out = af3_dirs
@@ -345,6 +530,162 @@ class TestWriteMissingJobs:
         runner.write_missing_jobs()
         missing_dir = inp.parent / "input_missing"
         assert len(list(missing_dir.glob("*.yaml"))) == 2
+
+    def test_colabfold_fasta_copies_incomplete_skips_completed(self, tmp_path):
+        inp = tmp_path / "cf_in"
+        out = tmp_path / "cf_out"
+        inp.mkdir()
+        for name in ("Job_Done", "Job_Pending", "Job_Failed", "Job_Running"):
+            (inp / f"{name}.fasta").write_text(f">{name}\nMKTAY:GVALS\n")
+
+        _make_pdb_outputs(out, "Job_Done", 5)
+        (out / "Job_Failed").mkdir(parents=True)
+        _make_pdb_outputs(out, "Job_Running", 2)
+
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        missing_dir = tmp_path / "cf_missing"
+        runner.write_missing_jobs(output_path=str(missing_dir))
+        copied = {p.name for p in missing_dir.glob("*.fasta")}
+        assert copied == {"Job_Pending.fasta", "Job_Failed.fasta", "Job_Running.fasta"}
+
+    def test_colabfold_csv_batch_mode_warns_and_copies_zero(self, tmp_path, caplog):
+        inp = tmp_path / "cf_csv_in"
+        out = tmp_path / "cf_csv_out"
+        inp.mkdir()
+        (inp / "colabfold_input.csv").write_text("id,sequence\nJobPartial,MKTAY:GVALS\n")
+        _make_pdb_outputs(out, "JobPartial", 2)  # incomplete subdir, no .fasta inputs
+
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        assert runner.inputs == []
+        missing_dir = tmp_path / "cf_csv_missing"
+        with caplog.at_level(logging.WARNING):
+            runner.write_missing_jobs(output_path=str(missing_dir))
+        assert any(r.levelno >= logging.WARNING for r in caplog.records)
+        if missing_dir.exists():
+            assert list(missing_dir.iterdir()) == []
+
+    def test_roundtrip_writer_to_runner_af3(self, tmp_path):
+        fasta = tmp_path / "prot.fasta"
+        fasta.write_text(">P1\nMKTAYIAK\n>P2\nGVALSKGE\n>P3\nLLKSDGQV\n")
+        inp = tmp_path / "af3_in"
+        out = tmp_path / "af3_out"
+        w = InteractomeWriter(fasta)
+        metas = w.write_interactome_jobs("af3", str(inp), mode="intra_pairs")
+        assert len(metas) == 3
+        assert all(Path(m["file_path"]).name.startswith("af3_") for m in metas)
+
+        # Complete the first job (AF3 lowercases output dir on Linux)
+        completed_name = metas[0]["name"]
+        _make_cif_outputs(out, completed_name.lower(), 10)
+
+        runner = InteractomeRunner(str(inp), str(out), mode="af3")
+        assert (runner.status["status"] == "COMPLETED").sum() == 1
+        assert (runner.status["status"] == "PENDING").sum() == 2
+
+        missing_dir = tmp_path / "af3_missing"
+        runner.write_missing_jobs(output_path=str(missing_dir))
+        copied = {p.name for p in missing_dir.glob("*.json")}
+        expected_missing = {Path(m["file_path"]).name for m in metas[1:]}
+        assert copied == expected_missing
+
+    def test_roundtrip_writer_to_runner_boltz2(self, tmp_path):
+        fasta = tmp_path / "prot.fasta"
+        fasta.write_text(">P1\nMKTAYIAK\n>P2\nGVALSKGE\n>P3\nLLKSDGQV\n")
+        inp = tmp_path / "boltz_in"
+        out = tmp_path / "boltz_out"
+        w = InteractomeWriter(fasta)
+        metas = w.write_interactome_jobs("boltz2", str(inp), mode="intra_pairs")
+        assert len(metas) == 3
+        assert all(Path(m["file_path"]).name.startswith("boltz2_") for m in metas)
+
+        runner_initial = InteractomeRunner(str(inp), str(out), mode="boltz2")
+        assert len(runner_initial.status) == 3
+        completed_ppi = runner_initial.status["PPI"].iloc[0]
+        _make_cif_outputs(out, completed_ppi, 5)
+
+        runner = InteractomeRunner(str(inp), str(out), mode="boltz2")
+        assert (runner.status["status"] == "COMPLETED").sum() == 1
+        assert (runner.status["status"] == "PENDING").sum() == 2
+
+        missing_dir = tmp_path / "boltz_missing"
+        runner.write_missing_jobs(output_path=str(missing_dir))
+        copied = {p.name for p in missing_dir.glob("*.yaml")}
+        all_written = {Path(m["file_path"]).name for m in metas}
+        assert len(copied) == 2
+        assert copied.issubset(all_written)
+        completed_file = next(
+            Path(m["file_path"]).name
+            for m in metas
+            if Path(m["file_path"]).stem == completed_ppi or m["name"] == completed_ppi
+        )
+        assert completed_file not in copied
+
+    def test_multijob_af3_batch_json_copied_once(self, tmp_path):
+        inp = tmp_path / "batch_in"
+        out = tmp_path / "batch_out"
+        inp.mkdir()
+        batch_jobs = [
+            {"name": "BatchA__B", "sequences": SEQS_AB},
+            {"name": "BatchC__D", "sequences": SEQS_CD},
+        ]
+        (inp / "batch.json").write_text(json.dumps(batch_jobs))
+
+        runner = InteractomeRunner(str(inp), str(out), mode="af3")
+        assert len(runner.status) == 2
+        assert (runner.status["status"] == "PENDING").all()
+
+        missing_dir = tmp_path / "batch_missing"
+        runner.write_missing_jobs(output_path=str(missing_dir))
+        copied = list(missing_dir.glob("*.json"))
+        assert len(copied) == 1
+        assert copied[0].name == "batch.json"
+
+    def test_preserves_original_filenames_and_accepts_path_output(self, tmp_path):
+        # AF3: source file is af3_ProtA__ProtB.json while internal job name is ProtA__ProtB
+        af3_in = tmp_path / "af3_in"
+        af3_out = tmp_path / "af3_out"
+        af3_in.mkdir()
+        af3_src = af3_in / "af3_ProtA__ProtB.json"
+        af3_payload = json.dumps({"name": "ProtA__ProtB", "sequences": SEQS_AB})
+        af3_src.write_text(af3_payload)
+
+        af3_missing = tmp_path / "af3_missing_path"  # Path object (not str)
+        af3_missing.mkdir()
+        sentinel = af3_missing / "keep.txt"
+        sentinel.write_text("do not delete")
+
+        af3_runner = InteractomeRunner(str(af3_in), str(af3_out), mode="af3")
+        af3_runner.write_missing_jobs(output_path=af3_missing)
+        # Re-running against existing Path output_path must not crash or erase unrelated files
+        af3_runner.write_missing_jobs(output_path=af3_missing)
+
+        copied_af3 = af3_missing / "af3_ProtA__ProtB.json"
+        assert copied_af3.exists()
+        assert not (af3_missing / "ProtA__ProtB.json").exists()
+        assert copied_af3.read_text() == af3_payload
+        assert sentinel.read_text() == "do not delete"
+
+        # Boltz2: source file is boltz2_ProtA__ProtB.yaml
+        boltz_in = tmp_path / "boltz_in"
+        boltz_out = tmp_path / "boltz_out"
+        boltz_in.mkdir()
+        boltz_src = boltz_in / "boltz2_ProtA__ProtB.yaml"
+        boltz_payload = yaml.dump({
+            "version": 1,
+            "sequences": [
+                {"protein": {"id": ["A"], "sequence": "MKTAYIAK"}},
+                {"protein": {"id": ["B"], "sequence": "GVALSKGE"}},
+            ],
+        })
+        boltz_src.write_text(boltz_payload)
+
+        boltz_missing = tmp_path / "boltz_missing_path"  # Path object (not str)
+        boltz_runner = InteractomeRunner(str(boltz_in), str(boltz_out), mode="boltz2")
+        boltz_runner.write_missing_jobs(output_path=boltz_missing)
+
+        copied_boltz = boltz_missing / "boltz2_ProtA__ProtB.yaml"
+        assert copied_boltz.exists()
+        assert copied_boltz.read_text() == boltz_payload
 
 
 # ---------------------------------------------------------------------------
@@ -389,6 +730,26 @@ class TestBuildColabfoldCommand:
         assert "--msa-mode" in cmd
         assert "single_sequence" in cmd
 
+    def test_use_gpu_relax_omitted_when_amber_false(self):
+        cmd = InteractomeRunner._build_colabfold_command(
+            colabfold_bin="colabfold_batch",
+            num_recycle=3, num_models=5, model_order="1,2,3,4,5",
+            amber=False, templates=False, use_gpu_relax=True,
+            random_seed=0, extra_flags=[],
+        )
+        assert "--amber" not in cmd
+        assert "--use-gpu-relax" not in cmd
+
+    def test_use_gpu_relax_included_when_amber_true(self):
+        cmd = InteractomeRunner._build_colabfold_command(
+            colabfold_bin="colabfold_batch",
+            num_recycle=3, num_models=5, model_order="1,2,3,4,5",
+            amber=True, templates=False, use_gpu_relax=True,
+            random_seed=0, extra_flags=[],
+        )
+        assert "--amber" in cmd
+        assert "--use-gpu-relax" in cmd
+
 
 # ---------------------------------------------------------------------------
 # _run_single_colabfold_job — dry_run mode only (no real subprocess)
@@ -410,20 +771,32 @@ class TestCheckColabfoldRunEdge:
         assert len(df) == 0
         assert "PPI" in df.columns
 
-    def test_relaxed_pdb_fallback(self, tmp_path):
-        """When *rank_*_model_*.pdb missing, falls back to *relaxed*.pdb."""
+    def test_relaxed_pdb_fallback_without_rank(self, tmp_path):
+        """When PDBs have *relaxed*.pdb WITHOUT _rank_(\\d+), fallback counts models accurately."""
         inp = tmp_path / "cf_in"
         out = tmp_path / "cf_out"
         inp.mkdir()
         (inp / "JobX.fasta").write_text(">JobX\nAAAA\n")
-        job_dir = out / "JobX"
-        job_dir.mkdir(parents=True)
-        # Create relaxed PDB files (not rank pattern)
-        for i in range(5):
-            (job_dir / f"JobX_relaxed_rank_{i:03d}.pdb").touch()
+        (inp / "JobY.fasta").write_text(">JobY\nGGGG\n")
+
+        job_x_dir = out / "JobX"
+        job_x_dir.mkdir(parents=True)
+        for i in range(1, 6):
+            (job_x_dir / f"JobX_relaxed_model_{i}.pdb").touch()
+
+        job_y_dir = out / "JobY"
+        job_y_dir.mkdir(parents=True)
+        for i in range(1, 4):
+            (job_y_dir / f"JobY_relaxed_model_{i}.pdb").touch()
+
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
-        row = runner.status[runner.status["PPI"] == "JobX"].iloc[0]
-        assert row["status"] == "COMPLETED"
+        row_x = runner.status[runner.status["PPI"] == "JobX"].iloc[0]
+        assert row_x["num_models"] == 5
+        assert row_x["status"] == "COMPLETED"
+
+        row_y = runner.status[runner.status["PPI"] == "JobY"].iloc[0]
+        assert row_y["num_models"] == 3
+        assert row_y["status"] == "RUNNING"
 
 
 class TestWriteMissingJobsSourceMissing:
@@ -560,13 +933,16 @@ class TestRunSingleColabfoldJobMocked:
 
 class TestRunColabfoldFastas:
     def test_dry_run_sequential(self, colabfold_dirs):
-        """L1293-1318: runs pending jobs sequentially in dry_run mode."""
+        """Runs pending jobs sequentially in dry_run mode without mutating status to FAILED."""
         inp, out = colabfold_dirs
         runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        assert (runner.status["status"] == "PENDING").all()
         results = runner.run_colabfold_fastas(dry_run=True)
         assert len(results) == 2
         assert all(r["status"] == "DRY_RUN" for r in results)
         assert all(r["returncode"] == 0 for r in results)
+        # dry_run must not refresh status against empty dirs created by dry_run
+        assert (runner.status["status"] == "PENDING").all()
 
     def test_dry_run_parallel(self, colabfold_dirs):
         """L1319-1326: ThreadPoolExecutor branch with max_workers=2."""
@@ -603,28 +979,72 @@ class TestRunColabfoldFastas:
         assert len(results) == 2  # Ghost__Job skipped, 2 real jobs ran
         assert "FASTA not found" in caplog.text
 
+    @pytest.mark.parametrize("bad_mode", ["af3", "boltz2"])
+    def test_non_colabfold_mode_raises(self, af3_dirs, boltz_dirs, bad_mode):
+        inp, out = af3_dirs if bad_mode == "af3" else boltz_dirs
+        runner = InteractomeRunner(str(inp), str(out), mode=bad_mode)
+        with pytest.raises(ValueError, match="colabfold"):
+            runner.run_colabfold_fastas(dry_run=True)
+
+    def test_refreshes_status_after_execution(self, colabfold_dirs):
+        inp, out = colabfold_dirs
+        runner = InteractomeRunner(str(inp), str(out), mode="colabfold")
+        assert (runner.status["status"] == "PENDING").all()
+
+        def fake_run(cmd, *args, **kwargs):
+            cmd_str = " ".join(str(c) for c in cmd)
+            for name in ("ProtA__ProtB", "ProtC__ProtD"):
+                if name in cmd_str:
+                    _make_pdb_outputs(out, name, 5)
+            proc = MagicMock()
+            proc.returncode = 0
+            return proc
+
+        with patch("subprocess.run", side_effect=fake_run):
+            results = runner.run_colabfold_fastas(dry_run=False)
+
+        assert len(results) == 2
+        assert all(r["status"] == "COMPLETED" for r in results)
+        assert (runner.status["status"] == "COMPLETED").all()
+        assert (runner.status["num_models"] == 5).all()
+
 
 class TestRunColabfoldCsvMocked:
-    def test_csv_failed_subprocess(self, tmp_path):
-        """Non-zero returncode from CSV batch yields FAILED status."""
-        from unittest.mock import patch, MagicMock
+    def test_csv_failed_subprocess_skips_reorganize_and_keeps_flat_files(self, tmp_path):
+        """Non-zero returncode yields FAILED and leaves flat outputs untouched."""
         csv = tmp_path / "batch.csv"
-        csv.write_text("id,sequence\ntest,AAAA\n")
+        csv.write_text("id,sequence\nProtA__ProtB,AAAA:GGGG\n")
         out = tmp_path / "out"
+        out.mkdir()
+        flat_pdb = out / "ProtA__ProtB_unrelaxed_rank_001_alphafold2_multimer_v3_model_1_seed_000.pdb"
+        flat_done = out / "ProtA__ProtB.done.txt"
+        flat_pdb.touch()
+        flat_done.touch()
+
         runner = InteractomeRunner.__new__(InteractomeRunner)
         runner.input_dir = tmp_path
         runner.output_dir = out
         runner.mode = "colabfold"
+
         mock_proc = MagicMock()
         mock_proc.returncode = 1
-        with patch("subprocess.run", return_value=mock_proc):
+
+        with patch("subprocess.run", return_value=mock_proc), \
+             patch(
+                 "virus_interactome.interactome_runner.reorganize_colabfold_outputs",
+                 wraps=runner_mod.reorganize_colabfold_outputs,
+             ) as reorg_spy:
             result = runner.run_colabfold_csv(str(csv), str(out))
+
         assert result["status"] == "FAILED"
         assert result["returncode"] == 1
+        reorg_spy.assert_not_called()
+        assert flat_pdb.exists()
+        assert flat_done.exists()
+        assert not (out / "ProtA__ProtB").exists()
 
     def test_csv_missing_binary_raises(self, tmp_path):
         """FileNotFoundError propagated when binary not found."""
-        from unittest.mock import patch
         csv = tmp_path / "batch.csv"
         csv.write_text("id,sequence\ntest,AAAA\n")
         out = tmp_path / "out"
@@ -636,22 +1056,36 @@ class TestRunColabfoldCsvMocked:
             with pytest.raises(FileNotFoundError):
                 runner.run_colabfold_csv(str(csv), str(out))
 
-    def test_csv_successful_subprocess(self, tmp_path):
-        """L1430: returncode=0 logs success and returns COMPLETED status."""
-        from unittest.mock import patch, MagicMock
+    def test_csv_successful_subprocess_calls_reorganize(self, tmp_path):
+        """returncode=0 logs success, returns COMPLETED, and calls reorganize_colabfold_outputs."""
         csv = tmp_path / "batch.csv"
-        csv.write_text("id,sequence\ntest,AAAA\n")
+        csv.write_text("id,sequence\nProtA__ProtB,AAAA:GGGG\n")
         out = tmp_path / "out"
+        out.mkdir()
+        flat_pdb = out / "ProtA__ProtB_unrelaxed_rank_001_alphafold2_multimer_v3_model_1_seed_000.pdb"
+        flat_pdb.touch()
+
         runner = InteractomeRunner.__new__(InteractomeRunner)
         runner.input_dir = tmp_path
         runner.output_dir = out
         runner.mode = "colabfold"
+
         mock_proc = MagicMock()
         mock_proc.returncode = 0
-        with patch("subprocess.run", return_value=mock_proc):
+
+        with patch("subprocess.run", return_value=mock_proc), \
+             patch(
+                 "virus_interactome.interactome_runner.reorganize_colabfold_outputs",
+                 wraps=runner_mod.reorganize_colabfold_outputs,
+             ) as reorg_spy:
             result = runner.run_colabfold_csv(str(csv), str(out))
+
         assert result["status"] == "COMPLETED"
         assert result["returncode"] == 0
+        reorg_spy.assert_called_once()
+        assert Path(reorg_spy.call_args[0][0]) == out
+        assert (out / "ProtA__ProtB" / flat_pdb.name).exists()
+        assert not flat_pdb.exists()
 
 
 class TestRunSingleColabfoldJob:

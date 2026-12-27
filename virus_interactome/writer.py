@@ -39,6 +39,8 @@ class PoolDesigner:
     """
 
     def __init__(self, proteome: ProteomeManager, token_limit: int, seed: int = 42) -> None:
+        if token_limit <= 0:
+            raise ValueError(f"token_limit must be > 0, got {token_limit}.")
         self._proteome = proteome
         self._token_limit = token_limit
         self._seed = seed
@@ -230,31 +232,34 @@ class InteractomeWriter:
         "boltz2":    {"ext": "yaml", "default_threshold": 1600},
         "colabfold": {"ext": "csv",  "default_threshold": 10000},
     }
+    _ENGINE_ALIASES: Dict[str, str] = {
+        "boltz": "boltz2",
+    }
 
     def __init__(
         self,
-        proteome_a: Union[str, ProteomeManager],
-        proteome_b: Union[str, ProteomeManager, None] = None,
+        proteome_a: Union[str, Path, ProteomeManager],
+        proteome_b: Union[str, Path, ProteomeManager, None] = None,
     ):
         self.proteome_a: Optional[ProteomeManager] = None
         self.proteome_b: Optional[ProteomeManager] = None
         self.mode = "intra"
 
-        if isinstance(proteome_a, str):
-            self.proteome_a = ProteomeManager(proteome_a)
+        if isinstance(proteome_a, (str, Path)):
+            self.proteome_a = ProteomeManager(str(proteome_a))
         elif isinstance(proteome_a, ProteomeManager):
             self.proteome_a = proteome_a
         else:
-            raise ValueError("proteome_a must be a string path or a ProteomeManager instance")
+            raise ValueError("proteome_a must be a string path, Path, or a ProteomeManager instance")
 
-        if isinstance(proteome_b, str):
-            self.proteome_b = ProteomeManager(proteome_b)
+        if isinstance(proteome_b, (str, Path)):
+            self.proteome_b = ProteomeManager(str(proteome_b))
             self.mode = "inter"
         elif isinstance(proteome_b, ProteomeManager):
             self.proteome_b = proteome_b
             self.mode = "inter"
         elif proteome_b is not None:
-            raise ValueError("proteome_b must be a string, ProteomeManager, or None")
+            raise ValueError("proteome_b must be a string, Path, ProteomeManager, or None")
 
     # ── Pair / job generators ─────────────────────────────────────────────────
 
@@ -299,11 +304,13 @@ class InteractomeWriter:
                 raise ValueError("source='b' or 'both' requires 'inter' mode with a proteome_b.")
 
         if source in {"a", "both"}:
-            for pid in (ids_a or self.proteome_a.ids):
+            iter_a = self.proteome_a.ids if ids_a is None else ids_a
+            for pid in iter_a:
                 yield (pid, self.proteome_a.sequences[pid], 1)
 
         if source in {"b", "both"}:
-            for pid in (ids_b or self.proteome_b.ids):
+            iter_b = self.proteome_b.ids if ids_b is None else ids_b
+            for pid in iter_b:
                 yield (pid, self.proteome_b.sequences[pid], 1)
 
     # ── Internal helpers ──────────────────────────────────────────────────────
@@ -369,13 +376,25 @@ class InteractomeWriter:
         """Build job iterator from mode string."""
         if mode == "intra_pairs":
             pairs = self.generate_intra_pairs()
-            if ids_a:
-                pairs = (p for p in pairs if p[0] in ids_a and p[1] in ids_a)
+            if ids_a is not None:
+                allowed_a = set(ids_a)
+                pairs = (p for p in pairs if p[0] in allowed_a and p[1] in allowed_a)
             return (("pair", p) for p in pairs)
         elif mode == "inter_pairs":
-            return (("pair", p) for p in self.generate_inter_pairs())
+            pairs = self.generate_inter_pairs()
+            if ids_a is not None:
+                allowed_a = set(ids_a)
+                pairs = (p for p in pairs if p[0] in allowed_a)
+            if ids_b is not None:
+                allowed_b = set(ids_b)
+                pairs = (p for p in pairs if p[1] in allowed_b)
+            return (("pair", p) for p in pairs)
         elif mode == "homomers":
-            return (("homo", h) for h in self.generate_homo_mers(nmin=nmin, nmax=nmax))
+            homos = self.generate_homo_mers(nmin=nmin, nmax=nmax)
+            if ids_a is not None:
+                allowed_a = set(ids_a)
+                homos = (h for h in homos if h[0] in allowed_a)
+            return (("homo", h) for h in homos)
         elif mode == "single":
             source = "both" if self.mode == "inter" else "a"
             return (("single", s) for s in self.generate_single_run(source=source, ids_a=ids_a, ids_b=ids_b))
@@ -420,6 +439,8 @@ class InteractomeWriter:
         Run with: ``colabfold_batch colabfold_input.csv <output_dir>``
         """
         metas: List[dict] = []
+        seen_names: Set[str] = set()
+        written_count = 0
         cf_csv_path = out_path / csv_name
         index_path = out_path / index_name
 
@@ -439,16 +460,28 @@ class InteractomeWriter:
                 seq_list, name, idA, idB = self._build_seq_list_from_entry(
                     kind, entry, mode, counts_map
                 )
+                is_valid, err = self.check_input(seq_list, residue_threshold)
+                if not is_valid:
+                    raise ValueError(f"Invalid input for ColabFold: {err}")
+
+                if name in seen_names:
+                    logger.warning("Duplicate job name '%s' detected in ColabFold batch output.", name)
+                seen_names.add(name)
+
                 total_res = sum(len(s) * c for _, s, c in seq_list)
                 is_over_limit = total_res > residue_threshold
                 warns = []
 
-                if not (skip_over_threshold and is_over_limit):
+                if skip_over_threshold and is_over_limit:
+                    warns.append(f"Skipped: total residues {total_res} exceed {residue_threshold}")
+                    file_path_str = ""
+                else:
                     seq_str = self._build_colabfold_seq_str(seq_list)
                     cf_writer.writerow([name, seq_str])
-
-                if is_over_limit:
-                    warns.append(f"Skipped: total residues {total_res} exceed {residue_threshold}")
+                    written_count += 1
+                    file_path_str = str(cf_csv_path)
+                    if is_over_limit:
+                        warns.append(f"Warning: total residues {total_res} exceed {residue_threshold}")
 
                 meta = {
                     "engine": "colabfold",
@@ -460,12 +493,12 @@ class InteractomeWriter:
                     "countB": seq_list[1][2] if len(seq_list) > 1 else "",
                     "total_residues": total_res,
                     "warnings": "|".join(warns),
-                    "file_path": str(cf_csv_path),
+                    "file_path": file_path_str,
                 }
                 metas.append(meta)
                 idx_writer.writerow(meta)
 
-        logger.info(f"[ColabFold] Written {len(metas)} jobs to {cf_csv_path}")
+        logger.info(f"[ColabFold] Written {written_count} jobs to {cf_csv_path}")
         return metas
 
     # ── Public write method ───────────────────────────────────────────────────
@@ -511,7 +544,7 @@ class InteractomeWriter:
         Returns:
             List of metadata dicts for every job processed.
         """
-        engine_lower = engine.lower()
+        engine_lower = self._ENGINE_ALIASES.get(engine.lower(), engine.lower())
         if engine_lower not in self._ENGINE_CONFIG:
             raise ValueError(
                 f"Unsupported engine '{engine}'. Must be one of: {list(self._ENGINE_CONFIG.keys())}"
@@ -535,6 +568,7 @@ class InteractomeWriter:
 
         # AF3 / Boltz2 — one file per job
         metas: List[dict] = []
+        seen_names: Set[str] = set()
         index_path = out_path / index_name
 
         with open(index_path, "w", newline="", encoding="utf-8") as fh:
@@ -547,19 +581,24 @@ class InteractomeWriter:
                 seq_list, name, idA, idB = self._build_seq_list_from_entry(
                     kind, entry, mode, counts_map
                 )
+                if name in seen_names:
+                    logger.warning("Duplicate job name '%s' detected; output file will collide.", name)
+                seen_names.add(name)
+
                 total_res = sum(len(s) * c for _, s, c in seq_list)
                 is_over_limit = total_res > threshold
                 warns = []
                 save_path_str = ""
 
-                if not (skip_over_threshold and is_over_limit):
+                if skip_over_threshold and is_over_limit:
+                    warns.append(f"Skipped: total residues {total_res} exceed {threshold}")
+                else:
                     base_name = filename_fmt.format(engine=engine_lower, name=name, ext=ext)
                     full_save_path = out_path / base_name
                     save_path_str = str(full_save_path)
                     self._write_job_file(engine_lower, seq_list, name, save_path_str, threshold)
-
-                if is_over_limit:
-                    warns.append(f"Skipped: total residues {total_res} exceed {threshold}")
+                    if is_over_limit:
+                        warns.append(f"Warning: total residues {total_res} exceed {threshold}")
 
                 meta = {
                     "engine": engine_lower,
@@ -704,12 +743,25 @@ class InteractomeWriter:
             raise ValueError(
                 f"write_pooled_jobs currently supports only 'colabfold', got '{engine}'."
             )
+        if token_limit <= 0:
+            raise ValueError(f"token_limit must be > 0, got {token_limit}.")
+
+        if self.mode == "inter":
+            logger.warning(
+                "write_pooled_jobs called in 'inter' mode: pooling proteome_a only (proteome_b is ignored)."
+            )
 
         out_path = Path(output_dir)
         out_path.mkdir(parents=True, exist_ok=True)
 
         proteome = self.proteome_a
         sequences = proteome.sequences
+
+        bad_ids = [pid for pid in sequences if "," in pid]
+        if bad_ids:
+            raise ValueError(
+                f"Protein IDs cannot contain commas (would corrupt pool_manifest.csv): {bad_ids}"
+            )
 
         designer = PoolDesigner(proteome, token_limit=token_limit, seed=seed)
         pools = designer.design_pools()
@@ -744,6 +796,12 @@ class InteractomeWriter:
 
             for idx, pool in enumerate(pools):
                 pool_id = f"pool_{idx:04d}"
+                if len(pool) > 26:
+                    logger.warning(
+                        "Pool '%s' contains %d proteins (> 26 single-character PDB chain IDs A–Z).",
+                        pool_id,
+                        len(pool),
+                    )
                 seq_str = ":".join(sequences[pid] for pid in pool)
                 cf_writer.writerow([pool_id, seq_str])
 
@@ -765,9 +823,14 @@ class InteractomeWriter:
     @staticmethod
     def get_colabfold_input(
         seq_list: List[Tuple[str, str, int]],
-        save_path: Optional[str] = None,
+        save_path: Optional[Union[str, Path]] = None,
+        residue_threshold: int = 10000,
     ) -> str:
-        """Build a ColabFold multimer sequence string and optionally save as FASTA."""
+        """Validate and build a ColabFold multimer sequence string; optionally save as FASTA."""
+        is_valid, err = InteractomeWriter.check_input(seq_list, residue_threshold)
+        if not is_valid:
+            raise ValueError(f"Invalid input for ColabFold: {err}")
+
         parts = []
         for _, seq, count in seq_list:
             parts.extend([seq] * count)
